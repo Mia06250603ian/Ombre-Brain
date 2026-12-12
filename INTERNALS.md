@@ -1020,6 +1020,7 @@ time curl -s -b "ombre_session=<你的>" https://ianmian.zeabur.app/api/network 
 | 读 | `GET /api/todos`(只读,原样返回条目,渲染交给前端) |
 | 写 | `POST /api/todos/add` / `toggle` / `delete`,鉴权与面板其余接口一致。**2026-11-01 加 `update`**(`{id, text}`,只改字、`by` 不动、另记 `edited`,不在正文标注改过),给 App 的 Journal 页长按改字用 |
 | 存储 | **复用晏那套**:`_load_todos_list` / `_save_todos_list`(原子写)/ `_new_todo_id`(4 位短码)。**别在面板这边另造一份写法**——两套写法迟早会写坏同一个文件 |
+| 读取失败 | 仅文件不存在时按空列表初始化。读不到、解析失败或结构异常时，面板和 MCP 都停止写入，保留原文件。创建日期经 rivers-system 的 dwell-bridge 转给 App，见该服务手册 Journal。 |
 | 并发 | 新增 `_todos_lock()`(照 `_letters_lock` 那套 flock):晏走 MCP、她走面板,两边都是「读整本 → 改 → 整本重写」,撞上时后写的会把先写的整个顶掉且不报错。⚠️ **两边都要拿这把锁** —— `_todos_impl` 的写路径 2026-09-01 部署前自审时补上了(**锁只有一边拿等于没锁**);只读路径不拿。测试钉了每条写路径各拿一次、只读不拿 |
 | 删 | **真删,不留底**(照晏那个 `remove=` 的行为;便利贴本来就是随手撕的东西,不像记忆桶有 `.history` 快照)。所以前端二次确认 |
 
