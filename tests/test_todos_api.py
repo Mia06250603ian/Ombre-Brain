@@ -47,6 +47,19 @@ def items_of(resp):
 
 
 class Test读:
+    @pytest.mark.parametrize("broken", [b"[", b"{}", b"[null]", b"\xff"])
+    def test_读取异常时两条新增路径都保留原件(self, client_and_server, broken):
+        import anyio
+        from pathlib import Path
+        client, server = client_and_server
+        path = Path(server._todos_path())
+        path.write_bytes(broken)
+        assert client.get("/api/todos").status_code == 500
+        assert client.post("/api/todos/add", json={"text": "新条"}).status_code == 500
+        assert path.read_bytes() == broken
+        assert "读取失败" in anyio.run(lambda: server._todos_impl(add="新条"))
+        assert path.read_bytes() == broken
+
     def test_空便利贴也能正常读(self, client_and_server):
         client, _ = client_and_server
         resp = client.get("/api/todos")

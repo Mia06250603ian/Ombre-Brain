@@ -1938,15 +1938,15 @@ def _todos_path() -> str:
 
 
 def _load_todos_list() -> list:
-    path = _todos_path()
-    if not os.path.exists(path):
-        return []
+    # 只有首次使用时文件不存在才视为空。读坏或结构错误必须中止后续整本重写。
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(_todos_path(), "r", encoding="utf-8") as f:
             data = _json_lib.load(f)
-        return data if isinstance(data, list) else []
-    except Exception:
+    except FileNotFoundError:
         return []
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise ValueError("便利贴文件格式异常，已停止写入")
+    return data
 
 
 def _save_todos_list(items: list) -> None:
