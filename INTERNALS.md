@@ -1907,3 +1907,7 @@ type: dynamic
 | B-08 | 🟡 低 | `decay_engine.py` | `run_decay_cycle()` | auto_resolve 同轮应用 ×0.05 |
 | B-09 | 🟡 低 | `server.py` | `hold()` | 用户 valence/arousal 优先 |
 | B-10 | 🟡 低 | `bucket_manager.py` | `create()` | feel 桶 domain=[] 不被填充 |
+
+### Intertidal 与新家备份的外部检查（2026-12-20，待上线）
+
+`.github/scripts/healthcheck.py` 复用原有每小时工作流和重试逻辑。检查 Intertidal 的公开健康响应、登录保护开关、保存配置、连续推送失败，以及 watch 中的定时器、备份和磁盘分类。不读聊天内容，不取备份，不更改 OB 的备份规则。状态缺失时单独报告采集问题，不能据此判断定时器已停。先按 rivers-system 的 `server/BACKUP.md` 更新采集与 dwell-bridge，确认 watch 正常再合并本改动。离线检查用 `python3 .github/scripts/test_healthcheck.py`。
