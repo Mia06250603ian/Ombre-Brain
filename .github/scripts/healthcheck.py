@@ -137,6 +137,7 @@ TOKEN_RENEW_HOW = ("换法:开一个会话让它驱动 `claude setup-token`(所�
 OB = "https://memory.miaian.xyz"
 SHIM = "https://shim.miaian.xyz"
 BRIDGE = "https://tg.miaian.xyz"
+INTERTIDAL = "https://intertidal.miaian.xyz/api/health"
 
 problems = []        # 会让这次运行变红(= 给她发邮件)
 notes = []           # 只打印,不报警
@@ -487,10 +488,46 @@ def check_refresh_alive():
 
 
 print("=" * 60)
+# 只解释约定的状态码，不把公开接口的任意文本转发给 Telegram。
+WATCH_ERRORS = {
+    "timer_unknown": "读不到备份定时器状态，请检查 rivers-stats 的采集权限",
+    "timer_off": "每日备份定时器没在运行或未设为开机启动，请检查 rivers-backup.timer",
+    "disk_unknown": "读不到磁盘用量，请检查 rivers-stats",
+    "disk_high": "系统盘使用率达到 85%，请检查磁盘占用",
+    "disk_critical": "紧急，系统盘使用率达到 95%，请尽快检查磁盘占用",
+    "attempt_unknown": "没有可靠的备份运行记录，请检查 rivers-backup",
+    "backup_stuck": "备份启动超过一小时仍无结果，请检查 rivers-backup 日志",
+    "backup_failed": "最近一次备份未正常完成，请检查 rivers-backup 日志",
+    "success_unknown": "无法确认最近一次上传成功的时间，请核对 rivers-backup 仓库",
+    "backup_critical": "紧急，连续两天未确认新备份，请检查定时器和上传日志",
+    "backup_late": "已过早上七点，仍未确认今天的备份，请检查 rivers-backup 日志",
+}
+
+
+def check_intertidal():
+    status, body, _ = fetch_retry(INTERTIDAL)
+    data = jload(body) if status is not None else None
+    if not check("Intertidal · 后端连接", isinstance(data, dict) and data.get("ok") is True,
+                 "无法取得正常响应，请检查域名、Caddy 和 dwell-bridge"):
+        return
+    check("Intertidal · 登录保护", data.get("locked") is True, "无法确认保护已开启，请优先检查服务配置")
+    check("Intertidal · 聊天记录保存", data.get("persisted") is True, "无法确认已开启保存，请检查数据目录和写入权限")
+    check("Intertidal · 主动消息", data.get("repeatedPushFailure") is not True,
+          "连续三次未接收主动消息，请检查 dwell-bridge 的 /push")
+    watch = data.get("watch")
+    if not isinstance(watch, dict) or watch.get("status") != "ok" or not isinstance(watch.get("issues"), list):
+        check("新家 · 状态采集", False, "采集缺失或超过十分钟，请查 rivers-stats.timer 和只读挂载，备份状态暂时未知")
+        return
+    for issue in watch["issues"]:
+        detail = WATCH_ERRORS.get(issue) if isinstance(issue, str) else None
+        check("新家 · 备份与磁盘", False, detail or "状态码未知，请核对体检脚本版本")
+
+
 print("许晏系统 · 每日体检")
 print("=" * 60)
 
 # ---- 1. 记忆库(晏靠它记事) ----
+check_intertidal()
 print("\n[1] 记忆库 Ombre Brain")
 st, txt, err = fetch_retry(f"{OB}/health")
 if not check("记忆库 · 服务活着", st is not None, err or ""):
