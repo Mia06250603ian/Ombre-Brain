@@ -31,7 +31,7 @@ def authfiles(hours_ago, status="active", **extra):
 
 def run(debug_payload, prev_run_hours=None, auth_files=None, cpa_pw=None,
         shim_auth=None, token_expires=None, shim_extra=None, backup_runs=None,
-        mcp_locked=None, mcp_token=None):
+        mcp_locked=None, mcp_token=None, app=None):
     """把所有 HTTP 请求换成假的;只有 /debug 用传进来的内容,其余一律健康。
 
     `prev_run_hours`:假装上一趟巡逻是几小时前(给告警窗口那段用)。
@@ -72,6 +72,10 @@ def run(debug_payload, prev_run_hours=None, auth_files=None, cpa_pw=None,
 
     def fake_urlopen(req, timeout=None):
         url = req.full_url
+        if url.endswith("/api/health"):
+            return FakeResp(json.dumps(app if app is not None else {
+                "ok": True, "locked": True, "persisted": True,
+                "watch": {"status": "ok", "issues": []}}))
         if "daily-backup.yml" in url:
             # 备份的运行记录(2026-09-23)。不传 = 昨天成功了一次(= 平时的样子,别干扰其它用例)
             if backup_runs == "炸":
@@ -395,6 +399,26 @@ code, out = run({"lastApiError": {"at": iso(0.1), "kind": "401 authentication_er
 ok = "[5] Telegram 推送" in out and "跳过 Telegram 推送" in out
 print(("  ✅ " if ok else "  ❌ ") + "没配 secret 时优雅跳过 Telegram,不影响结论")
 fail += 0 if ok else 1
+
+base = dict(ok=True, locked=True, persisted=True, watch={"status": "ok", "issues": []})
+for changes, expected in [
+    ({"ok": False}, "无法取得正常响应"),
+    ({"locked": False}, "无法确认保护"),
+    ({"persisted": False}, "写入权限"),
+    ({"repeatedPushFailure": True}, "连续三次"),
+    ({"watch": {"status": "stale"}}, "采集缺失"),
+    ({"watch": None}, "采集缺失"),
+    *[({"watch": {"status": "ok", "issues": [issue]}}, label)
+      for issue, label in [("timer_off", "定时器没在运行"), ("backup_failed", "未正常完成"),
+                           ("backup_late", "早上七点"), ("backup_critical", "连续两天"),
+                           ("disk_high", "85%"), ("disk_critical", "95%"), ("private-text", "状态码未知")]]
+]:
+    code, out = run({}, app={**base, **changes})
+    ok = code == 1 and expected in out and "private-text" not in out
+    if "采集缺失" in expected or "正常响应" in expected:
+        ok = ok and "定时器没在运行" not in out
+    print(("  ✅ " if ok else "  ❌ ") + "Intertidal " + expected)
+    fail += int(not ok)
 
 print(f"\n{'全部通过' if not fail else str(fail) + ' 项没过'}")
 sys.exit(1 if fail else 0)
