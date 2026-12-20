@@ -1911,3 +1911,7 @@ type: dynamic
 ### Intertidal 与新家备份的外部检查（2026-12-20，待上线）
 
 `.github/scripts/healthcheck.py` 复用原有每小时工作流和重试逻辑。检查 Intertidal 的公开健康响应、登录保护开关、保存配置、连续推送失败，以及 watch 中的定时器、备份和磁盘分类。不读聊天内容，不取备份，不更改 OB 的备份规则。状态缺失时单独报告采集问题，不能据此判断定时器已停。先按 rivers-system 的 `server/BACKUP.md` 更新采集与 dwell-bridge，确认 watch 正常再合并本改动。离线检查用 `python3 .github/scripts/test_healthcheck.py`。
+
+### 2026-12-20 Intertidal 体检同步
+
+.github/scripts/healthcheck.py 在正式体检后同步记忆库、OB 备份、授权日期、上游认证、晏、新模型和备用桥的状态。只送状态码，健康时只解除对应异常，演习不写聊天。先部署 rivers-system 的 dwell-bridge，再在 .github/workflows/healthcheck.yml 的 permissions 下与 actions 平级加入 id-token: write。看 Hourly Healthcheck 日志的「App 体检同步成功」，仅绿色不代表已同步。未授权、离线或验证失败保留原邮件与 TG，取消权限可停用同步。无须改服务或长期密钥。

@@ -178,7 +178,58 @@ def fetch_retry(url, **kw):
     return None, None, last
 
 
+report = {}
+
+
+def publish_report():
+    # No credentials or diagnostics in the payload. Keep independent alarms on failure.
+    import hashlib
+    import urllib.parse
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+
+    url = os.getenv("ACTIONS_ID_TOKEN_REQUEST_URL")
+    token = os.getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    if not url or not token or os.getenv("GITHUB_REPOSITORY") != "Mia06250603ian/Ombre-Brain":
+        print("  · App 体检同步未启用")
+        return
+    codes = sorted(report.values())
+    audience = "intertidal-health-" + hashlib.sha256(",".join(codes).encode()).hexdigest()
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+        request = urllib.request.Request(url + ("&" if "?" in url else "?") + "audience=" + audience,
+                                         headers={"Authorization": "Bearer " + token})
+        with opener.open(request, timeout=8) as response:
+            identity = json.load(response)["value"]
+        request = urllib.request.Request("https://intertidal.miaian.xyz/api/watch/health",
+                                         data=json.dumps({"codes": codes}).encode(),
+                                         headers={"Authorization": "Bearer " + identity,
+                                                  "Content-Type": "application/json"})
+        with opener.open(request, timeout=10) as response:
+            if json.load(response).get("ok") is not True:
+                raise ValueError()
+        print("  · App 体检同步成功")
+    except Exception as exc:
+        print("::warning::App 体检同步失败 " + type(exc).__name__)
+
+
 def check(name, ok, detail=""):
+    # Within each group a failure wins over any successful sub-check.
+    for prefix, failure in (("记忆库 · 记忆桶", "memory_data"), ("记忆库 · ", "memory_down"),
+                            ("晏 · 新模型", "model_bad"), ("晏 · 上游认证", "upstream_down"),
+                            ("凭证 · ", "upstream_down"), ("晏 · ", "ian_down"), ("桥 · ", "bridge_down")):
+        if name.startswith("记忆库 · 每日备份"):
+            break
+        if name.startswith(prefix):
+            group = failure.split("_")[0]
+            if not ok:
+                report[group] = failure
+            else:
+                report.setdefault(group, group + "_ok")
+            break
     # detail 只在失败时打印 —— 成功那行跟着一句「她发的消息进不来」会把人吓一跳
     print(("  ✅ " + name) if ok else ("  ❌ " + name + (f" — {detail}" if detail else "")))
     if not ok:
@@ -306,6 +357,7 @@ def check_backup():
         streak += 1
     last_age = age_hours(done[0].get("run_started_at") or done[0].get("created_at"))
     if streak >= BACKUP_FAIL_STREAK:
+        report["obbackup"] = "obbackup_failed"
         check("记忆库 · 每日备份在推", False,
               f"连续 {streak} 次失败。最常见是 OB 推备份用的 GitHub 钥匙过期(日志里有 "
               "`could not read Password`);去 Actions 看 Daily Backup 的日志,"
@@ -315,11 +367,14 @@ def check_backup():
               "GitHub 已经为这次单独发过邮件")
         notes.append("每日备份:最近一次失败(只有一次,先不叫)")
     elif last_age is not None and last_age > BACKUP_STALE_HOURS:
+        report["obbackup"] = "obbackup_late"
         check("记忆库 · 每日备份在推", False,
               f"最近一次备份运行是 {last_age:.0f} 小时前 —— 定时任务没在跑。"
               "去 Actions 看 Daily Backup 是不是被 GitHub 停用了(仓库久没动静会被自动停)")
     else:
         ago = "时间读不出来" if last_age is None else f"{last_age:.0f} 小时前"
+        if last_age is not None and done and done[0].get("conclusion") == "success":
+            report["obbackup"] = "obbackup_ok"
         check("记忆库 · 每日备份在推", True)
         notes.append(f"每日备份:最近一次成功({ago})")
 
@@ -386,6 +441,7 @@ def check_token_expiry():
     if not raw:
         if SHIM_AUTH == "direct":
             # **直连了却没人盯日期 = 保护根本没装**。这不是「看着奇怪」,是铁定不对,必须叫。
+            report["auth"] = "auth_unknown"
             check("长期令牌 · 到期提醒已配", False,
                   f"晏已经在直连(/health 报 auth=direct),但仓库变量 {TOKEN_EXPIRES_ENV} 是空的 —— "
                   f"**到期这件事现在没有任何人盯着**,而长期令牌到期前一秒都完全正常、没有别的信号。"
@@ -397,6 +453,7 @@ def check_token_expiry():
     exp = parse_expiry(raw)
     if exp is None:
         # **日期写错不能静默** —— 那等于保护没在工作。一直报到改对为止。
+        report["auth"] = "auth_unknown"
         check("长期令牌 · 到期日配置", False,
               f"{TOKEN_EXPIRES_ENV} 写的不是日期({raw!r}),到期提醒现在是**没在工作**的状态。"
               f"改成 `YYYY-MM-DD`(例:2027-09-12)")
@@ -407,6 +464,7 @@ def check_token_expiry():
     notes.append(f"长期令牌 {exp.date()} 到期(还有 {left:.0f} 天)")
 
     if left <= 0:
+        report["auth"] = "auth_expired"
         check("长期令牌 · 还没过期", False,
               f"**令牌已经过期**({exp.date()}),晏现在多半已经不可用。{TOKEN_RENEW_HOW}。"
               f"应急退路:删掉 Zeabur 上的 `CLAUDE_CODE_OAUTH_TOKEN` + restart,自动退回代理线路"
@@ -421,9 +479,11 @@ def check_token_expiry():
     left_txt = "不到 1 天" if left < 1 else f"{left:.0f} 天"
     for d in sorted(TOKEN_WARN_DAYS):
         if left <= d:
+            report["auth"] = f"auth_{d}"
             check(f"长期令牌 · 还有 {d} 天以上", False,
                   f"令牌还有 **{left_txt}**到期({exp.date()},这是 {d} 天档的提醒)。{TOKEN_RENEW_HOW}")
             return
+    report["auth"] = "auth_ok"
     check("长期令牌 · 到期还早", True)
 
 
@@ -662,6 +722,7 @@ if from_health or debug is not None:
     # 攒几天就知道 GitHub 到底给不给我们「每小时」,不用另做一套观测(也不用定时唤醒会话去数)。
     print(f"  ⓘ 体检节拍:{why_win} → 认证告警窗口取 {win:.1f} 小时")
     notes.append(f"巡逻间隔 {why_win},告警窗口 {win:.1f} 小时")
+    report.setdefault("upstream", "upstream_ok")
     e = auth_error
     if not e:
         print("  ⓘ 最近一次上游报错:无认证故障" if from_health else "  ⓘ 最近一次上游报错:无")
@@ -696,6 +757,9 @@ print("=" * 60)
 if os.environ.get("HEALTHCHECK_TEST_ALARM", "").strip().lower() == "true":
     print("\n[演习] 这是手动触发的演习,不是真故障 —— 下面这条是假的。")
     problems.append("【演习】这是一次人为触发的告警测试,系统本身没有问题")
+
+if os.getenv("HEALTHCHECK_TEST_ALARM", "").strip().lower() != "true":
+    publish_report()
 
 if problems:
     print(f"\n❌ 体检不通过,{len(problems)} 项有问题:")
