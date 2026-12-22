@@ -25,6 +25,7 @@
 # 被谁依赖：server.py, decay_engine.py
 # ============================================================
 
+import copy
 import os
 import math
 import logging
@@ -59,6 +60,8 @@ class BucketManager:
         self.archive_dir = os.path.join(self.base_dir, "archive")
         self.feel_dir = os.path.join(self.base_dir, "feel")
         self.fuzzy_threshold = config.get("matching", {}).get("fuzzy_threshold", 50)
+        # Per-file parsed bucket cache keyed by file_path -> (mtime_ns, size, bucket_dict)
+        self._bucket_cache: dict[str, tuple[int, int, dict]] = {}
         self.max_results = config.get("matching", {}).get("max_results", 5)
 
         # --- Wikilink config / 双链配置 ---
@@ -933,6 +936,8 @@ class BucketManager:
         if include_archive:
             dirs.append(self.archive_dir)
 
+        seen_paths: set[str] | None = set() if include_archive else None
+
         for dir_path in dirs:
             if not os.path.exists(dir_path):
                 continue
@@ -941,9 +946,16 @@ class BucketManager:
                     if not filename.endswith(".md"):
                         continue
                     file_path = os.path.join(root, filename)
+                    if seen_paths is not None:
+                        seen_paths.add(file_path)
                     bucket = self._load_bucket(file_path)
                     if bucket:
                         buckets.append(bucket)
+
+        if seen_paths is not None and self._bucket_cache:
+            for stale_path in list(self._bucket_cache.keys()):
+                if stale_path not in seen_paths:
+                    self._bucket_cache.pop(stale_path, None)
 
         return buckets
 
@@ -1061,20 +1073,40 @@ class BucketManager:
     # Internal: load bucket data from .md file
     # 内部：从 .md 文件加载桶数据
     # ---------------------------------------------------------
+    @staticmethod
+    def _clone_bucket(bucket: dict) -> dict:
+        return {
+            "id": bucket["id"],
+            "metadata": copy.deepcopy(bucket["metadata"]),
+            "content": bucket["content"],
+            "path": bucket["path"],
+        }
+
     def _load_bucket(self, file_path: str) -> Optional[dict]:
         """
         Parse a Markdown file and return structured bucket data.
+        Uses an (mtime_ns, size)-validated in-memory cache to avoid redundant
+        YAML frontmatter parsing on unchanged files, returning an isolated copy.
         解析 Markdown 文件，返回桶的结构化数据。
         """
         try:
+            st = os.stat(file_path)
+            sig = (st.st_mtime_ns, st.st_size)
+            cached = self._bucket_cache.get(file_path)
+            if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+                return self._clone_bucket(cached[2])
+
             post = frontmatter.load(file_path)
-            return {
+            bucket = {
                 "id": post.get("id", Path(file_path).stem),
                 "metadata": dict(post.metadata),
                 "content": post.content,
                 "path": file_path,
             }
+            self._bucket_cache[file_path] = (sig[0], sig[1], bucket)
+            return self._clone_bucket(bucket)
         except Exception as e:
+            self._bucket_cache.pop(file_path, None)
             logger.warning(
                 f"Failed to load bucket file / 加载桶文件失败: {file_path}: {e}"
             )
