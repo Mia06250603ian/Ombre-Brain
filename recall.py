@@ -24,31 +24,38 @@ import math
 import re
 from datetime import datetime, timedelta
 
-# 稀有词的门槛:出现在 ≤ max(RARE_MIN, 全库桶数 × RARE_RATIO) 条记忆里。
-# 2026-09-30 按真实库定的 5%(410 条 → 21):日常词 声音 22 / 第一次 30 / 吃饭 44 / 开心 50 / 说话 60 / 记忆 73 / 我们 119 被挡住,
-# 专名 海边 5 / 螃蟹 5 / 鼻炎 10 / 纪念日 12 / 代码 13 / 吵架 14 / zeabur 17 放行。现场量法见 INTERNALS 3.3.2。
+# 稀有词的门槛:出现在 ≤ min(RARE_MAX, max(RARE_MIN, 全库桶数 × RARE_RATIO)) 条记忆里。
+# 2026-12-25 收紧并封顶:原 5% 随库增长越来越松(379 条时放行到 19,把「依赖/脆弱/认错/工作/设计」
+# 这类日常词都当成稀有词)。现改 3.5% 且封顶 15,库再大也不会越放越松。
 RARE_MIN = 3
-RARE_RATIO = 0.05
+RARE_RATIO = 0.035
+RARE_MAX = 15
 MIN_TAG_LEN = 2
 
-# 永远不算「具体的事」的词(2026-09-30 上线当晚她的真实消息撞出来的):
-# 光按出现次数分不开 —— 真实库里「委屈」16、「想你」14、「难受」13,和「代码」14、「纪念日」14 一个量级。
-# 情绪词 / 称呼 / 聊天口头语会出现在她大半的话里,拿它们去翻旧事,翻出来的只会是「另一次她也委屈了」。
+# 永远不算「具体的事」的词(2026-09-30 初版 + 2026-12-25 按线上 30 条真实 Ripple 账单补齐):
+# 光按出现次数分不开 —— 情绪词 / 称呼 / 聊天口头语 / 抽象互动词会出现在她大半的话里,
+# 拿它们去翻旧事,翻出来的只会是「另一次她也委屈/卖萌/认错了」。
 # 系统与工具词(awaken / 归档 / 窗口…)是她跟晏聊这套系统本身时说的,翻出来的是维护记录,不是共同经历。
 # 要加词直接往里加;改完跑 tests/test_recall.py。
 STOP_WORDS = {
-    # 情绪
+    # 情绪与互动状态
     "开心", "高兴", "快乐", "难过", "伤心", "委屈", "难受", "生气", "气死", "烦", "烦死", "焦虑", "害怕", "紧张",
     "心疼", "吃醋", "撒娇", "想你", "想念", "思念", "喜欢", "爱你", "抱抱", "亲亲", "哭", "哭哭", "笑死",
     "孤单", "寂寞", "累", "好累", "无聊", "开心果", "幸福", "安全感", "温暖", "失落", "崩溃", "感动", "担心",
+    "认错", "卖萌", "傲娇", "耍赖", "尴尬", "依赖", "脆弱", "犹豫", "心虚", "在意", "坦诚", "逃避", "脾气",
+    "被骂", "占有欲", "依恋", "情感表达", "角色扮演",
     # 称呼
     "老公", "老婆", "宝宝", "宝贝", "哥哥", "佳佳", "晏", "许晏", "daddy", "你", "我", "我们", "她",
-    # 聊天口头语
+    "男朋友", "女朋友", "恋人", "对象", "伴侣", "少爷", "大少爷", "大小姐", "想她",
+    # 聊天口头语与抽象词
     "晚安", "早安", "早上好", "在吗", "回来", "到家", "吃饭", "睡觉", "起床", "洗澡", "说话", "聊天", "第一次",
     "今天", "昨天", "明天", "现在", "刚才", "一起", "日常", "记忆", "声音", "消息",
+    "同意", "等待", "风险", "适配", "思想", "刻板", "刻意", "算了", "位置", "回应", "约定", "工作", "设计",
+    "我来", "提醒",
     # 系统 / 工具
     "awaken", "breath", "hold", "trace", "dream", "pulse", "grow", "archive", "ob", "记忆库", "归档", "窗口",
     "压缩", "上下文", "系统", "claude", "模型", "session", "对话归档", "贴纸", "表情包", "语音", "图片",
+    "测试", "功能", "优化", "修复", "部署", "更新",
 }
 
 
@@ -102,19 +109,51 @@ class WordDF:
         return self._cache[w]
 
 
+_ASCII_WORD_RE = re.compile(r"^[a-z0-9]+$")
+
+
+def _tag_in_query(tag: str, query_lower: str) -> bool:
+    """纯英文/数字标签必须整词命中(两侧不能紧贴字母/数字),防 ds 误撞 needs/hands、mac 误撞 machine。"""
+    if _ASCII_WORD_RE.match(tag):
+        return re.search(rf"(?<![a-z0-9]){re.escape(tag)}(?![a-z0-9])", query_lower) is not None
+    return tag in query_lower
+
+
 def rare_limit(n_buckets: int) -> int:
-    return max(RARE_MIN, math.ceil(n_buckets * RARE_RATIO))
+    return min(RARE_MAX, max(RARE_MIN, math.ceil(n_buckets * RARE_RATIO)))
 
 
 def rare_tags_in(query: str, tags: list, df, limit: int) -> list[str]:
     """这个桶的标签里,哪些**原样出现在她这句话里**且在全库不常见。"""
     q = (query or "").lower()
     hits = []
+    seen = set()
     for t in tags or []:
         t = str(t).strip().lower()
-        if len(t) >= MIN_TAG_LEN and t not in STOP_WORDS and t in q and df.get(t, 0) <= limit:
+        if len(t) >= MIN_TAG_LEN and t not in STOP_WORDS and t not in seen and _tag_in_query(t, q) and df.get(t, 0) <= limit:
             hits.append(t)
+            seen.add(t)
     return hits
+
+
+def is_strong_hit(rare: list[str], name: str, content: str, df) -> bool:
+    """主角门槛(2026-12-25):单靠 1 个 2 字边角标签不放行,防「少爷→Anthropic上市」「写信→定时发信新功能」。
+    满足任一条即放行:
+      1) 同时命中 ≥ 2 个不同的稀有词;
+      2) 命中了长度 ≥ 3 的具体词(如「配得感」「飞行棋」「千与千寻」「muse」);
+      3) 命中的词直接出现在记忆标题里(说明它是这条记忆的主角);
+      4) 极稀有专名(全库仅出现 ≤ 2 条记忆)且在正文里出现 ≥ 2 次(如「阿蟹」「小雅」)。"""
+    if len(rare) >= 2:
+        return True
+    if any(len(r) >= 3 for r in rare):
+        return True
+    name_l = (name or "").lower()
+    if any(r in name_l for r in rare):
+        return True
+    content_l = (content or "").lower()
+    if any(df.get(r, 0) <= 2 and content_l.count(r) >= 2 for r in rare):
+        return True
+    return False
 
 
 def _parse_dt(raw) -> datetime | None:
@@ -142,6 +181,9 @@ def excluded_reason(meta: dict, now: datetime, min_age_hours: float, is_expired=
         return "pinned"              # 钉选的 awaken 每次都带全文,再附是重复
     if meta.get("type") == "feel":
         return "feel"                # 他自己的感受,不当「旧事」递
+    domains = [str(d).strip() for d in (meta.get("domain") or [])]
+    if "对话归档" in domains or str(meta.get("name", "")).startswith("session_"):
+        return "session_archive"     # 大杂烩对话归档桶(awaken 已带最新全文),别靠边角标签乱浮现
     if meta.get("dormant"):
         return "dormant"
     if int(meta.get("denied", 0) or 0) > 0:
@@ -194,17 +236,19 @@ def pick(query: str, matches: list[dict], all_buckets: list[dict], now: datetime
             why = "cooldown"
         if not why and not rare:
             why = "no_rare_word"
+        if not why and not is_strong_hit(rare, meta.get("name", ""), b.get("content", ""), df):
+            why = "weak_hit"
         overlap = name_overlap(query, meta.get("name", ""), rare) if not why else 0
         if len(candidates) < 3:
             candidates.append({"id": b["id"], "name": meta.get("name", b["id"]),
                                "score": b.get("score", 0), "rare": rare, "overlap": overlap, "skip": why})
         if not why:
-            eligible.append((overlap, len(eligible), b, rare))
-    # 合格的里面:先比桶名跟她这句话重合多少(见 name_overlap),一样再按 search() 原来的顺序。
-    # 全都是 0 时等于原行为(取第一个合格的)。
+            min_df = min((df.get(r, limit) for r in rare), default=limit)
+            eligible.append((overlap, len(rare), -min_df, -len(eligible), b, rare))
+    # 合格的里面:先比桶名跟她这句话重合多少(见 name_overlap),再比命中几个稀有词、词有多稀有,一样再按 search() 原来的顺序。
     chosen = None
     if eligible:
-        _, _, b, rare = max(eligible, key=lambda e: (e[0], -e[1]))
+        _, _, _, _, b, rare = max(eligible, key=lambda e: (e[0], e[1], e[2], e[3]))
         chosen = (b, rare)
     if chosen is None:
         reason = "empty" if not matches else "no_trusted_hit"

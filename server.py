@@ -975,6 +975,13 @@ async def _breath_impl(
     q_arousal = arousal if 0 <= arousal <= 1 else None
 
     fetch_limit = max_results * 4 + 10
+    # 2026-12-25: 向量近邻只算一次,供 search() 预筛与下方语义通道共用(原来重复调两次 embedding API)
+    vector_results = []
+    try:
+        vector_results = await embedding_engine.search_similar(query, top_k=max(50, fetch_limit))
+    except Exception as e:
+        logger.warning(f"Vector search failed, using keyword only / 向量搜索失败: {e}")
+
     try:
         matches = await bucket_mgr.search(
             query,
@@ -982,6 +989,7 @@ async def _breath_impl(
             domain_filter=domain_filter,
             query_valence=q_valence,
             query_arousal=q_arousal,
+            vector_results=vector_results,
         )
     except Exception as e:
         logger.error(f"Search failed / 检索失败: {e}")
@@ -997,19 +1005,51 @@ async def _breath_impl(
     # 真实库实测(410 条、gemini-embedding-001,20 个查询):0.5 形同虚设 —— 任何查询都有 430~447 个桶过线,
     # 库里真没有的事(「她养的狗」「搬家」)也照样拿满 5 条「语义关联」,几乎永远到不了「未找到相关记忆」。
     # 真没有的事最高分 0.56~0.69;真有的事(含换说法)大多 0.70~0.81。量法见 INTERNALS 3.3.1。
+    # 2026-12-25 改进:
+    #   1) 复用上面已算好的 vector_results,不再重复调 API;
+    #   2) 过滤已归档/feel 桶(它们本就不该混进普通检索);
+    #   3) 融合排序:双通道同时命中的加分,纯向量高分不再硬塞队尾被 max_results=5 切掉,
+    #      并对 resolved / denied 应用与关键词通道相同的降权。
+    vector_sim_map = {bid: sim for bid, sim in vector_results}
+    for b in matches:
+        sim = vector_sim_map.get(b["id"], 0.0)
+        if sim > VECTOR_MIN_SIM and int(b["metadata"].get("denied", 0) or 0) == 0:
+            b["score"] = round(min(100.0, b.get("score", 0.0) + (sim - VECTOR_MIN_SIM) * 30.0), 2)
+
     matched_ids = {b["id"] for b in matches}
-    try:
-        vector_results = await embedding_engine.search_similar(query, top_k=fetch_limit)
-        for bucket_id, sim_score in vector_results:
-            if bucket_id not in matched_ids and sim_score > VECTOR_MIN_SIM:
-                bucket = await bucket_mgr.get(bucket_id)
-                if bucket and not (bucket["metadata"].get("pinned") or bucket["metadata"].get("protected")):
-                    bucket["score"] = round(sim_score * 100, 2)
-                    bucket["vector_match"] = True
-                    matches.append(bucket)
-                    matched_ids.add(bucket_id)
-    except Exception as e:
-        logger.warning(f"Vector search failed, using keyword only / 向量搜索失败: {e}")
+    archive_prefix = os.path.abspath(bucket_mgr.archive_dir) + os.sep
+    feel_prefix = os.path.abspath(bucket_mgr.feel_dir) + os.sep
+    domain_filter_set = {d.lower() for d in domain_filter} if domain_filter else None
+    for bucket_id, sim_score in vector_results[:fetch_limit]:
+        if bucket_id in matched_ids or sim_score <= VECTOR_MIN_SIM:
+            continue
+        bucket = await bucket_mgr.get(bucket_id)
+        if not bucket:
+            continue
+        meta = bucket.get("metadata", {})
+        if meta.get("pinned") or meta.get("protected"):
+            continue
+        btype = str(meta.get("type", "")).lower()
+        raw_path = bucket.get("path") or bucket.get("file_path") or ""
+        fpath = os.path.abspath(raw_path) if raw_path else ""
+        if btype in ("archive", "archived", "feel") or fpath.startswith(archive_prefix) or fpath.startswith(feel_prefix):
+            continue
+        if domain_filter_set:
+            b_domains = {str(d).lower() for d in (meta.get("domain") or [])}
+            if b_domains and not (b_domains & domain_filter_set):
+                continue
+        vec_score = sim_score * 100.0
+        if meta.get("resolved", False):
+            vec_score *= 0.3
+        denied_n = int(meta.get("denied", 0) or 0)
+        if denied_n > 0:
+            vec_score *= 0.1 ** min(denied_n, 2)
+        bucket["score"] = round(vec_score, 2)
+        bucket["vector_match"] = True
+        matches.append(bucket)
+        matched_ids.add(bucket_id)
+
+    matches.sort(key=lambda b: b.get("score", 0.0), reverse=True)
 
     # --- Apply date filter after both channels are collected ---
     if dt_from or dt_to:
@@ -2957,7 +2997,10 @@ async def api_recall(request):
     try:
         all_buckets = await bucket_mgr.list_all(include_archive=False)
         # search() 不 touch,只读;跳过向量预筛(用不上,还每句多调一次 embedding API);全库只读一遍
-        matches = await bucket_mgr.search(query, limit=20, use_embedding=False, all_buckets=all_buckets)
+        # 2026-12-25: limit 不再写死 20,防「老公/今天」等常见标签把真正命中稀有词的老桶挤出前 20
+        matches = await bucket_mgr.search(
+            query, limit=max(20, len(all_buckets)), use_embedding=False, all_buckets=all_buckets
+        )
         for b in matches:
             b["content"] = strip_wikilinks(b.get("content", ""))
         out = _recall.pick(query, matches, all_buckets, datetime.now(),

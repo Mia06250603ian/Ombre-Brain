@@ -1586,6 +1586,17 @@ shim 在她每句话进晏之前来问「有没有一件相关的旧事」,**最
   其余 31 句空手(含「开心」「吃饭了没」「你爱我吗」「记忆库是不是又出问题了」)。「晚安」那句 shim 本来就不问(重置词)。
 - ⚠️ 真实库里常被提到的人和事(某个名字在超过 5% 的记忆里出现)会被当成日常词而**不触发** —— 那是有意的:提得多的事翻出哪一件都不准。
   要调改 `recall.py` 顶部两个常数,改前后都跑 `tests/test_recall.py`,最好再拿真实库彩排一次。
+- **2026-12-25 精度收紧 + `breath` 检索修复**(按线上 30 条真实 Ripple 账单定位):
+  - **自动浮现(`/api/recall` + `recall.py`)**:
+    1. `rare_limit` 改为 `min(15, max(3, ceil(n * 0.035)))` — 收紧且封顶,防记忆库增长后日常词漏进来;
+    2. **主角门槛(`is_strong_hit`)**:只命中 1 个 2 字标签时,要求该词出现在记忆标题里,或是全库 ≤2 条且在正文重复出现 ≥2 次的极稀有专名(如「阿蟹」「小雅」);命中 ≥2 个稀有词或 ≥3 字具体词照常放行。直接拦截「少爷→Anthropic上市」「卖萌→小灰猫表情包」「写信→定时发信新功能」这类边角标签误触发;
+    3. **纯英文/数字标签整词匹配**:防 `ds` 误撞 `needs`/`hands`、`mac` 误撞 `machine`;
+    4. **跳过对话归档桶(`session_archive`)**并按真实账单补齐 `STOP_WORDS`(称呼与抽象互动词);
+    5. `/api/recall` 调用 `bucket_mgr.search` 的 `limit` 改为 `max(20, len(all_buckets))`,防常见标签把真正命中稀有词的老桶挤出前 20。
+  - **主动检索(`breath` + `bucket_manager.search`)**:
+    1. `breath` 只调一次 `embedding_engine.search_similar` 并复用到 `bucket_mgr.search(vector_results=...)`,去掉原来重复调两次的开销;
+    2. 向量通道过滤 `archive` 与 `feel` 桶,并按 `score` 融合排序(双通道同命中加分,高分语义结果不再硬塞队尾被 `max_results=5` 切掉),同样应用 `resolved`/`denied` 降权;
+    3. `_calc_topic_score` 支持空格多词拆开算分。
 
 ### 3.4 Token 限制 / 截断
 
