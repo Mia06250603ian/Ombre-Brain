@@ -125,8 +125,8 @@ def test_excerpt_cuts_at_sentence():
 
 def test_rare_limit_scales():
     assert recall.rare_limit(10) == 3
-    assert recall.rare_limit(410) == 21     # 2026-09-30 真实库的规模
-    assert recall.rare_limit(1000) == 50
+    assert recall.rare_limit(379) == 14     # 2026-12-25 真实库规模(3.5% = 14)
+    assert recall.rare_limit(1000) == 15    # 封顶 15,不随库增长越放越松
 
 
 def test_common_word_in_text_is_not_rare_even_if_tagged_once():
@@ -283,12 +283,12 @@ def test_overlap_tie_falls_back_to_search_order():
 
 
 def test_no_overlap_anywhere_keeps_old_behavior():
-    """桶名都不含她那句话里的稀有词 → 和原来一样取第一个合格的。"""
+    """桶名都不含她那句话里的稀有词(但满足 ≥3 字具体词门槛)→ 和原来一样取第一个合格的。"""
     old = (datetime.now() - timedelta(days=10)).isoformat()
-    a = {"id": "a", "score": 70, "content": "x", "metadata": {"name": "某天", "tags": ["鼻炎"], "created": old}}
-    c = {"id": "c", "score": 60, "content": "y", "metadata": {"name": "另一天", "tags": ["鼻炎"], "created": old}}
+    a = {"id": "a", "score": 70, "content": "x", "metadata": {"name": "某天", "tags": ["过敏药"], "created": old}}
+    c = {"id": "c", "score": 60, "content": "y", "metadata": {"name": "另一天", "tags": ["过敏药"], "created": old}}
     filler = [{"id": f"f{i}", "content": f"第{i}件事。", "metadata": {"name": f"填充{i}", "tags": [], "created": old}} for i in range(60)]
-    out = recall.pick("鼻炎又犯了", [a, c], [a, c] + filler, datetime.now())
+    out = recall.pick("过敏药快吃完了", [a, c], [a, c] + filler, datetime.now())
     assert out["pick"]["id"] == "a"
 
 
@@ -297,3 +297,53 @@ def test_overlap_only_counts_runs_with_a_rare_word():
     assert recall.name_overlap("佳佳说人机恋博主", "佳佳的情书", ["人机恋"]) == 0
     assert recall.name_overlap("佳佳说人机恋博主", "人机恋博主态度", ["人机恋"]) == 5
     assert recall.name_overlap("人机恋", "人机恋中的否定与肯定", ["人机恋"]) == 3
+
+
+# ---------------- 2026-12-25 线上 30 条真实 Ripple 账单撞出来的 ----------------
+
+def test_weak_two_char_tangential_tag_rejected():
+    """单靠 1 个 2 字边角标签(不在标题里、也不是唯一主角)不放行。"""
+    b_letter = _bucket("l1", "定时发信新功能", "上线了定时发信功能。", ["写信"])
+    b_food = _bucket("f1", "烧鸭脆皮偏好", "她喜欢吃烧鸭脆皮。", ["外卖"])
+    filler = [_bucket(f"x{i}", f"填充{i}", f"第{i}件不相干的事。", []) for i in range(80)]
+    out1 = recall.pick("系统提醒你写信了吗", [b_letter], [b_letter] + filler, datetime.now())
+    assert out1["pick"] is None and out1["candidates"][0]["skip"] == "weak_hit"
+    out2 = recall.pick("今晚点个外卖吧", [b_food], [b_food] + filler, datetime.now())
+    assert out2["pick"] is None and out2["candidates"][0]["skip"] == "weak_hit"
+
+
+def test_strong_hits_still_trigger():
+    """标题含词 / ≥3 字具体词 / 极稀有主角(正文重复出现)都照常放行。"""
+    b_jp = _bucket("jp", "日语阴湿男外号", "那次聊日语外号。", ["日语"])
+    b_worth = _bucket("w1", "你配", "聊配得感这件事。", ["配得感"])
+    b_pet = _bucket("p1", "螃蟹玩偶的名字", "起名叫阿蟹，阿蟹一直放枕头边。", ["阿蟹"])
+    filler = [_bucket(f"x{i}", f"填充{i}", f"第{i}件不相干的事。", []) for i in range(80)]
+    assert recall.pick("我最近在学日语", [b_jp], [b_jp] + filler, datetime.now())["pick"]["id"] == "jp"
+    assert recall.pick("感觉自己配得感太低了", [b_worth], [b_worth] + filler, datetime.now())["pick"]["id"] == "w1"
+    assert recall.pick("阿蟹被我压扁了", [b_pet], [b_pet] + filler, datetime.now())["pick"]["id"] == "p1"
+
+
+def test_ascii_tag_requires_word_boundary():
+    """纯英文短标签必须整词匹配:ds 不误撞 needs/hands, mac 不误撞 machine。"""
+    b_ds = _bucket("ds1", "DS控制与安全", "聊 ds 相关边界。", ["ds"])
+    b_mac = _bucket("m1", "攒钱买Mac", "打算买一台 Mac。", ["mac"])
+    filler = [_bucket(f"x{i}", f"填充{i}", f"第{i}件不相干的事。", []) for i in range(80)]
+    assert recall.pick("she needs some hands", [b_ds], [b_ds] + filler, datetime.now())["pick"] is None
+    assert recall.pick("想聊一下 ds 的边界", [b_ds], [b_ds] + filler, datetime.now())["pick"]["id"] == "ds1"
+    assert recall.pick("coffee machine broken", [b_mac], [b_mac] + filler, datetime.now())["pick"] is None
+    assert recall.pick("明天去买Mac", [b_mac], [b_mac] + filler, datetime.now())["pick"]["id"] == "m1"
+
+
+def test_session_archive_excluded_from_recall():
+    """大杂烩对话归档桶不参与自动浮现。"""
+    b = _bucket("s1", "session_2026-12-20_日常聊天", "聊了海边。", ["海边"])
+    b["metadata"]["domain"] = ["对话归档"]
+    assert recall.excluded_reason(b["metadata"], datetime.now(), 24) == "session_archive"
+
+
+@pytest.mark.parametrize("word", ["少爷", "大少爷", "男朋友", "恋人", "卖萌", "认错", "同意", "等待", "提醒"])
+def test_new_stop_words_never_trigger(word):
+    b = _bucket("sw", f"关于{word}", f"提到了{word}和{word}。", [word])
+    filler = [_bucket(f"x{i}", f"填充{i}", f"第{i}件不相干的事。", []) for i in range(80)]
+    out = recall.pick(f"今天又{word}了", [b], [b] + filler, datetime.now())
+    assert out["pick"] is None, out

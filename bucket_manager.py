@@ -670,6 +670,7 @@ class BucketManager:
         query_arousal: float = None,
         use_embedding: bool = True,
         all_buckets: list[dict] = None,
+        vector_results: list[tuple[str, float]] = None,
     ) -> list[dict]:
         """
         Multi-dimensional indexed search for memory buckets.
@@ -681,6 +682,7 @@ class BucketManager:
           use_embedding=False 跳过向量预筛 —— 自动浮现只认原话里的稀有标签,向量那一步用不上,
             还会每句话多调一次 embedding API(慢、花额度);
           all_buckets 传进来就不再自己 list_all 一遍(调用方已经读过全库)。
+        vector_results(2026-12-25):调用方已算好向量近邻时直接传入,避免 breath 重复调两次 embedding API。
         """
         if not query or not query.strip():
             return []
@@ -711,9 +713,10 @@ class BucketManager:
         # --- 第1.5层：embedding 预筛（可选，缩小精排候选集）---
         if use_embedding and self.embedding_engine and self.embedding_engine.enabled:
             try:
-                vector_results = await self.embedding_engine.search_similar(query, top_k=50)
+                if vector_results is None:
+                    vector_results = await self.embedding_engine.search_similar(query, top_k=50)
                 if vector_results:
-                    vector_ids = {bid for bid, _ in vector_results}
+                    vector_ids = {bid for bid, _ in vector_results[:50]}
                     emb_candidates = [b for b in candidates if b["id"] in vector_ids]
                     if emb_candidates:
                         # Always keep buckets where query exactly matches a tag,
@@ -828,25 +831,49 @@ class BucketManager:
 
         # Detect short CJK queries (e.g. 2-char person names) that must not be split
         is_short_cjk = len(q) <= 4 and any('一' <= c <= '鿿' for c in q)
+        terms = [t for t in q_lower.split() if len(t) >= 2]
+        multi_term = len(terms) >= 2
+
+        def _match_piece(piece: str, text_lower: str) -> float:
+            if not text_lower:
+                return 0.0
+            piece_short_cjk = len(piece) <= 4 and any('一' <= c <= '鿿' for c in piece)
+            if piece_short_cjk:
+                return 100.0 if piece in text_lower else 0.0
+            if piece in text_lower:
+                return 100.0
+            return float(fuzz.partial_ratio(piece, text_lower))
 
         def _match(text: str) -> float:
             """Return 0~100 relevance. Exact substring for short CJK, fuzzy otherwise."""
             if not text:
                 return 0.0
+            text_l = text.lower()
             if is_short_cjk:
-                return 100.0 if q_lower in text.lower() else 0.0
-            return float(fuzz.partial_ratio(q_lower, text))
+                return 100.0 if q_lower in text_l else 0.0
+            whole = float(fuzz.partial_ratio(q_lower, text_l))
+            if multi_term:
+                avg_terms = sum(_match_piece(t, text_l) for t in terms) / len(terms)
+                return max(whole, avg_terms)
+            return whole
 
         # --- Tier 1: tags (keywords field) ---
         tags = meta.get("tags", [])
         tag_exact = 0.0   # exact full-field or substring match → ×6
         tag_fuzzy = 0.0   # fuzzy match → ×2.5
-        for tag in tags:
-            tag_l = tag.lower()
+        tags_lower = [str(tag).lower() for tag in tags]
+        for tag_l in tags_lower:
             if q_lower == tag_l or q_lower in tag_l or tag_l in q_lower:
                 tag_exact = 100.0
                 break
-            tag_fuzzy = max(tag_fuzzy, fuzz.partial_ratio(q_lower, tag))
+            tag_fuzzy = max(tag_fuzzy, fuzz.partial_ratio(q_lower, tag_l))
+        if multi_term and tag_exact < 100.0 and tags_lower:
+            matched_terms = sum(
+                1 for term in terms
+                if any(term == tl or term in tl or tl in term for tl in tags_lower)
+            )
+            if matched_terms > 0:
+                tag_exact = max(tag_exact, 100.0 * matched_terms / len(terms))
 
         # --- Tier 2: name (structural) + content body ---
         name_score   = _match(meta.get("name", ""))
