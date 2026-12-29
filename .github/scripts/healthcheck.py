@@ -317,7 +317,7 @@ def check_backup():
     (**不是新密钥**,和 auth_window_hours 同一把、同一个 `actions: read` 权限)。
 
     **两条都得是「铁定不对」才叫**(铁律①):
-      · **连续 2 次失败才叫**:单次失败可能只是那一刻 OB 正在重启 / 部署(docker 计划先停再换),
+      · **连续 2 次失败就叫**:未超时的单次失败可能只是那一刻 OB 正在重启 / 部署(docker 计划先停再换),
         第二天自愈;而 GitHub 对**每一次**失败都会发邮件,单次不会漏掉。
         连续两天都挂 = 不是巧合,是钥匙/仓库/服务出了持续性的问题。
       · **最近一次运行超过 50 小时** = 定时任务整个没在跑(GitHub 会给 60 天没动静的仓库
@@ -362,15 +362,16 @@ def check_backup():
               f"连续 {streak} 次失败。最常见是 OB 推备份用的 GitHub 钥匙过期(日志里有 "
               "`could not read Password`);去 Actions 看 Daily Backup 的日志,"
               "修法见 rivers-system/OPERATIONS.md《备份推不上去》")
-    elif streak == 1:
-        print("  ⓘ 最近一次备份失败了,但只有一次(可能碰上 OB 重启),明天还挂才报警;"
-              "GitHub 已经为这次单独发过邮件")
-        notes.append("每日备份:最近一次失败(只有一次,先不叫)")
+    # 单次失败只在未超时的时候宽限，否则后续停跑会一直漏报。
     elif last_age is not None and last_age > BACKUP_STALE_HOURS:
         report["obbackup"] = "obbackup_late"
         check("记忆库 · 每日备份在推", False,
               f"最近一次备份运行是 {last_age:.0f} 小时前 —— 定时任务没在跑。"
               "去 Actions 看 Daily Backup 是不是被 GitHub 停用了(仓库久没动静会被自动停)")
+    elif streak == 1:
+        print("  ⓘ 最近一次备份失败了,但只有一次(可能碰上 OB 重启),明天还挂才报警;"
+              "GitHub 已经为这次单独发过邮件")
+        notes.append("每日备份:最近一次失败(只有一次,先不叫)")
     else:
         ago = "时间读不出来" if last_age is None else f"{last_age:.0f} 小时前"
         if last_age is not None and done and done[0].get("conclusion") == "success":
