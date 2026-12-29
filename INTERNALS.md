@@ -1926,3 +1926,5 @@ type: dynamic
 ### 2026-12-20 Intertidal 体检同步
 
 .github/scripts/healthcheck.py 在正式体检后同步记忆库、OB 备份、授权日期、上游认证、晏、新模型和备用桥的状态。只送状态码，健康时只解除对应异常，演习不写聊天。先部署 rivers-system 的 dwell-bridge，再在 .github/workflows/healthcheck.yml 的 permissions 下与 actions 平级加入 id-token: write。看 Hourly Healthcheck 日志的「App 体检同步成功」，仅绿色不代表已同步。未授权、离线或验证失败保留原邮件与 TG，取消权限可停用同步。无须改服务或长期密钥。
+
+**OB 每日备份告警（2026-12-29）**　`.github/scripts/healthcheck.py` 的 `check_backup()` 只看 Daily Backup 的成功和失败记录。连续两次失败优先报 `obbackup_failed`，否则距最近一条记录的启动时间超过 50 小时报 `obbackup_late`。单次失败的宽限必须放在超时判断之后，否则失败后停跑会一直漏报。该检查不验证备份内容。离线验证用 `python3 .github/scripts/test_healthcheck.py`。
