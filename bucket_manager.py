@@ -27,6 +27,7 @@
 
 import copy
 import os
+import re
 import math
 import logging
 import shutil
@@ -40,6 +41,88 @@ from rapidfuzz import fuzz
 from utils import generate_bucket_id, sanitize_name, safe_path, now_iso
 
 logger = logging.getLogger("ombre_brain.bucket")
+
+
+# Optional Chinese word segmentation (installed in production via requirements.txt)
+try:
+    import jieba as _jieba
+    _jieba.setLogLevel(logging.WARNING)
+except Exception:  # pragma: no cover
+    _jieba = None
+
+_CJK_RE = re.compile(r"[\u3400-\u9fff]+")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9_'-]{2,}")
+_SEARCH_STOP_TERMS = {
+    "的", "了", "在", "是", "我", "你", "他", "她", "它", "们", "我们", "你们", "他们", "她们",
+    "和", "跟", "与", "把", "被", "给", "让", "就", "都", "也", "还", "很", "太", "好", "真",
+    "去", "来", "看", "说", "想", "要", "会", "能", "过", "着", "个", "这", "那", "这个", "那个",
+    "一个", "一些", "有", "没有", "没", "不", "不是", "吗", "呢", "啊", "呀", "吧", "啦", "哦",
+    "嗯", "嘛", "哈", "哈哈", "上次", "那次", "以前", "之前", "时候", "今天", "昨天", "明天",
+    "现在", "刚才", "一起", "一下", "一点", "怎么", "什么", "为什么", "哪里", "什么时候",
+    "the", "and", "for", "are", "but", "not", "you", "with", "this", "that", "from", "have",
+}
+_SEARCH_STOP_CHARS = set("的了在是我你他她们和跟与把被给让就都也还很太去来看说想要会能过着个这那一有没不吗呢啊呀吧啦哦嗯嘛")
+
+
+def extract_search_terms(query: str) -> list[str]:
+    """Split a Chinese/English query into meaningful search terms without breaking 2-3 char names."""
+    q = (query or "").strip().lower()
+    if not q:
+        return []
+    # Explicit whitespace-separated multi-term queries (e.g. "asyncio Python event loop")
+    ws_parts = [p for p in q.split() if len(p) >= 2 and p not in _SEARCH_STOP_TERMS]
+    if len(ws_parts) >= 2:
+        return list(dict.fromkeys(ws_parts))
+
+    terms: list[str] = []
+    for tok in _ASCII_TOKEN_RE.findall(q):
+        if tok not in _SEARCH_STOP_TERMS:
+            terms.append(tok)
+
+    q_cjk = q
+    for ph in ("上次", "那次", "以前", "之前", "时候", "今天", "昨天", "明天", "现在", "刚才",
+               "我们", "你们", "他们", "她们", "一起", "一下", "一点", "一个", "这个", "那个"):
+        if ph in q_cjk:
+            q_cjk = q_cjk.replace(ph, " ")
+
+    for run in _CJK_RE.findall(q_cjk):
+        if len(run) < 2:
+            continue
+        if len(run) <= 3:
+            if run not in _SEARCH_STOP_TERMS:
+                terms.append(run)
+            continue
+        # Strip leading/trailing function chars and split on function chars into content chunks
+        if _jieba is not None:
+            for seg in _jieba.lcut_for_search(run):
+                seg = seg.strip()
+                if len(seg) >= 2 and seg not in _SEARCH_STOP_TERMS:
+                    terms.append(seg)
+        else:
+            # Pure-stdlib fallback: split on function chars, keep 2-3 char chunks or bigrams
+            chunk = []
+            chunks = []
+            for ch in run:
+                if ch in _SEARCH_STOP_CHARS:
+                    if chunk:
+                        chunks.append("".join(chunk))
+                        chunk = []
+                else:
+                    chunk.append(ch)
+            if chunk:
+                chunks.append("".join(chunk))
+            for part in chunks:
+                if len(part) < 2:
+                    continue
+                if len(part) <= 3:
+                    if part not in _SEARCH_STOP_TERMS:
+                        terms.append(part)
+                else:
+                    for i in range(len(part) - 1):
+                        bg = part[i:i + 2]
+                        if bg not in _SEARCH_STOP_TERMS:
+                            terms.append(bg)
+    return list(dict.fromkeys(terms))
 
 
 class BucketManager:
@@ -771,9 +854,9 @@ class BucketManager:
                 weight_sum = self.w_topic + self.w_emotion + self.w_time + self.w_importance
                 normalized = (total / weight_sum) * 100 if weight_sum > 0 else 0
 
-                # Tag-exact matches always pass threshold regardless of score.
-                # A bucket tagged "汤唯" must surface when queried "汤唯" even if
-                # its content score is low (old bucket, thin content, etc.).
+                # Tag-exact / direct title or content hit always passes threshold regardless of age.
+                # A bucket tagged "汤唯" or titled/containing the query (or >=2 distinct query terms)
+                # must surface even if it is an older bucket with low time_score.
                 q_lower_check = query.strip().lower()
                 has_tag_exact = any(
                     q_lower_check == t.lower()
@@ -781,12 +864,31 @@ class BucketManager:
                     or t.lower() in q_lower_check
                     for t in meta.get("tags", [])
                 )
+                name_l_check = str(meta.get("name", "")).lower()
+                content_l_check = str(bucket.get("content", "")[:2000]).lower()
+                has_name_exact = len(q_lower_check) >= 2 and q_lower_check in name_l_check
+                has_content_exact = len(q_lower_check) >= 2 and q_lower_check in content_l_check
+                q_terms_check = extract_search_terms(q_lower_check)
+                has_multi_exact = False
+                if len(q_terms_check) >= 2:
+                    haystack = f"{name_l_check} {' '.join(str(t).lower() for t in meta.get('tags', []))} {content_l_check}"
+                    matched_q_terms = sum(1 for term in q_terms_check if term in haystack)
+                    has_multi_exact = matched_q_terms >= 2 and (matched_q_terms / len(q_terms_check)) >= 0.5
+                has_direct_hit = has_tag_exact or has_name_exact or has_content_exact or has_multi_exact
+
+                # Noise gate: recent high-importance buckets must not clear the 50-point line
+                # on near-zero text relevance when there is no direct match.
+                min_topic_gate = 0.25
+                passes_threshold = (
+                    (normalized >= self.fuzzy_threshold and topic_score >= min_topic_gate)
+                    or has_direct_hit
+                )
 
                 # Threshold check uses raw (pre-penalty) score so resolved buckets
                 # 阈值用原始分数判定，确保 resolved 桶在关键词命中时仍可被搜出
                 # remain reachable by keyword (penalty applied only to ranking).
-                if normalized >= self.fuzzy_threshold or has_tag_exact:
-                    if has_tag_exact and normalized < self.fuzzy_threshold:
+                if passes_threshold:
+                    if has_direct_hit and normalized < self.fuzzy_threshold:
                         normalized = float(self.fuzzy_threshold)
                     # Resolved buckets get ranking penalty (but still reachable by keyword)
                     # 已解决的桶仅在排序时降权
@@ -832,15 +934,15 @@ class BucketManager:
         q = query.strip()
         q_lower = q.lower()
 
-        # Detect short CJK queries (e.g. 2-char person names) that must not be split
-        is_short_cjk = len(q) <= 4 and any('一' <= c <= '鿿' for c in q)
-        terms = [t for t in q_lower.split() if len(t) >= 2]
+        # Detect short CJK queries (e.g. 2-3 char person names) that must not be split
+        is_short_cjk = len(q) <= 3 and any('\u4e00' <= c <= '\u9fff' for c in q)
+        terms = extract_search_terms(q_lower)
         multi_term = len(terms) >= 2
 
         def _match_piece(piece: str, text_lower: str) -> float:
             if not text_lower:
                 return 0.0
-            piece_short_cjk = len(piece) <= 4 and any('一' <= c <= '鿿' for c in piece)
+            piece_short_cjk = len(piece) <= 4 and any('\u4e00' <= c <= '\u9fff' for c in piece)
             if piece_short_cjk:
                 return 100.0 if piece in text_lower else 0.0
             if piece in text_lower:
@@ -848,28 +950,37 @@ class BucketManager:
             return float(fuzz.partial_ratio(piece, text_lower))
 
         def _match(text: str) -> float:
-            """Return 0~100 relevance. Exact substring for short CJK, fuzzy otherwise."""
+            """Return 0~100 relevance. Exact substring for short CJK, term coverage + fuzzy otherwise."""
             if not text:
                 return 0.0
             text_l = text.lower()
             if is_short_cjk:
                 return 100.0 if q_lower in text_l else 0.0
-            whole = float(fuzz.partial_ratio(q_lower, text_l))
+            if q_lower in text_l:
+                return 100.0
+            # For 4-char CJK queries with no split terms, stay strict to avoid random 1-char fuzz noise
+            if len(q) <= 4 and not multi_term and any('\u4e00' <= c <= '\u9fff' for c in q):
+                return 100.0 if q_lower in text_l else 0.0
             if multi_term:
                 avg_terms = sum(_match_piece(t, text_l) for t in terms) / len(terms)
-                return max(whole, avg_terms)
-            return whole
+                # Only allow raw partial_ratio when query has no CJK (long CJK sentences inflate partial_ratio)
+                has_cjk = any('\u4e00' <= c <= '\u9fff' for c in q_lower)
+                if has_cjk:
+                    return avg_terms
+                return max(float(fuzz.partial_ratio(q_lower, text_l)), avg_terms)
+            return float(fuzz.partial_ratio(q_lower, text_l))
 
         # --- Tier 1: tags (keywords field) ---
         tags = meta.get("tags", [])
-        tag_exact = 0.0   # exact full-field or substring match → ×6
-        tag_fuzzy = 0.0   # fuzzy match → ×2.5
+        tag_exact = 0.0
+        tag_fuzzy = 0.0
         tags_lower = [str(tag).lower() for tag in tags]
         for tag_l in tags_lower:
             if q_lower == tag_l or q_lower in tag_l or tag_l in q_lower:
                 tag_exact = 100.0
                 break
-            tag_fuzzy = max(tag_fuzzy, fuzz.partial_ratio(q_lower, tag_l))
+            if not is_short_cjk:
+                tag_fuzzy = max(tag_fuzzy, fuzz.partial_ratio(q_lower, tag_l))
         if multi_term and tag_exact < 100.0 and tags_lower:
             matched_terms = sum(
                 1 for term in terms
@@ -877,9 +988,11 @@ class BucketManager:
             )
             if matched_terms > 0:
                 tag_exact = max(tag_exact, 100.0 * matched_terms / len(terms))
+        # Combine exact & fuzzy into one tag channel so exact hits aren't diluted by unreachable fuzzy weight
+        tag_score = max(tag_exact, tag_fuzzy * 0.65)
 
         # --- Tier 2: name (structural) + content body ---
-        name_score   = _match(meta.get("name", ""))
+        name_score = _match(meta.get("name", ""))
         content_score = _match(bucket.get("content", "")[:2000])
 
         # --- Tier 3: domain fuzzy ---
@@ -888,21 +1001,38 @@ class BucketManager:
             default=0.0,
         )
 
-        W_TAG_EXACT   = 6.0
-        W_TAG_FUZZY   = 2.5
-        W_NAME        = 3.0
-        W_CONTENT     = self.content_weight   # default 1.0
-        W_DOMAIN      = 1.5
+        W_TAG     = 5.0
+        W_NAME    = 3.5
+        W_CONTENT = self.content_weight   # default 2.0
+        W_DOMAIN  = 1.0
 
         final = (
-            tag_exact    * W_TAG_EXACT
-            + tag_fuzzy  * W_TAG_FUZZY
+            tag_score * W_TAG
             + name_score * W_NAME
             + content_score * W_CONTENT
-            + domain_score  * W_DOMAIN
+            + domain_score * W_DOMAIN
         )
-        max_possible = (W_TAG_EXACT + W_TAG_FUZZY + W_NAME + W_CONTENT + W_DOMAIN) * 100.0
-        return final / max_possible
+        max_possible = (W_TAG + W_NAME + W_CONTENT + W_DOMAIN) * 100.0
+        base = final / max_possible
+
+        # Exact-match floor: if query literally appears in title/content or >=2 terms hit content,
+        # don't let missing tags/domain crush topic_score below relevance.
+        floor = 0.0
+        name_l = str(meta.get("name", "")).lower()
+        body_l = str(bucket.get("content", "")[:2000]).lower()
+        if len(q_lower) >= 2:
+            if q_lower in name_l:
+                floor = max(floor, 0.72)
+            elif q_lower in body_l:
+                floor = max(floor, 0.52)
+        if multi_term:
+            haystack = f"{name_l} {' '.join(tags_lower)} {body_l}"
+            matched_cnt = sum(1 for term in terms if term in haystack)
+            if matched_cnt >= 2:
+                cov = matched_cnt / len(terms)
+                if cov >= 0.5:
+                    floor = max(floor, 0.45 + 0.30 * cov)
+        return max(base, floor)
 
     # ---------------------------------------------------------
     # Emotion resonance sub-score:

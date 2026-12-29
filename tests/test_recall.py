@@ -347,3 +347,105 @@ def test_new_stop_words_never_trigger(word):
     filler = [_bucket(f"x{i}", f"填充{i}", f"第{i}件不相干的事。", []) for i in range(80)]
     out = recall.pick(f"今天又{word}了", [b], [b] + filler, datetime.now())
     assert out["pick"] is None, out
+
+
+# ---------------- 2026-12-29 混合召回 + 小模型裁判(借鉴 Callback_DLC 思路)----------------
+
+@pytest.mark.parametrize("text", ["在吗", "哈哈哈哈哈哈", "晚安", "今天好累啊", "我到家了", "今天好开心呀", "有点难过"])
+def test_chitchat_fast_gate(text):
+    assert recall.is_chitchat_only(text)
+
+
+@pytest.mark.parametrize("text", ["阿蟹今天被我压扁了", "鼻炎又犯了好难受", "明天去买Mac", "这杯拿铁可惜你喝不到"])
+def test_non_chitchat_passes_gate(text):
+    assert not recall.is_chitchat_only(text)
+
+
+def test_build_candidates_recovers_long_tags_and_frequent_topics():
+    """长标签(过敏性鼻炎 vs 鼻炎)与高频真实主题(df>15)都应进入候选池,不再被旧规则误杀。"""
+    nose = _bucket("nose_long", "换季过敏", "她换季过敏性鼻炎犯了，买了鼻喷雾。", ["过敏性鼻炎", "喷雾"])
+    freq = [_bucket(f"cat_{i}", f"团子日常{i}", f"团子今天第{i}次撒娇。", ["团子"]) for i in range(20)]
+    sick = _bucket("cat_sick", "团子肠胃炎", "团子去宠物医院打针治肠胃炎。", ["团子", "肠胃炎"])
+    filler = [_bucket(f"f_{i}", f"杂事{i}", f"第{i}件不相干的杂事。", []) for i in range(80)]
+    pool = [nose, sick] + freq + filler
+
+    cands_nose = recall.build_candidates("鼻炎又犯了好难受", pool, datetime.now())
+    assert any(c["id"] == "nose_long" for c in cands_nose), cands_nose
+
+    cands_cat = recall.build_candidates("团子今天又去宠物医院打针了", pool, datetime.now())
+    assert cands_cat and cands_cat[0]["id"] == "cat_sick", cands_cat
+
+
+def test_parse_judge_choice():
+    assert recall.parse_judge_choice('{"pick": null}', {"0", "1"}) == ("none", None)
+    assert recall.parse_judge_choice('```json\n{"pick": "1"}\n```', {"0", "1"}) == ("pick", "1")
+    assert recall.parse_judge_choice('{"pick": 0}', {"0", "1"}) == ("pick", "0")
+    assert recall.parse_judge_choice('{"pick": "9"}', {"0", "1"}) == ("invalid", None)
+    assert recall.parse_judge_choice("not json", {"0", "1"}) == ("invalid", None)
+
+
+@pytest.mark.asyncio
+async def test_select_recall_hybrid_judge_pick_reject_and_timeout_fallback():
+    """验证语义联想选中、边角撞词被裁判拦截、超时安全兜底不泄露未经裁判的纯向量候选。"""
+    import asyncio
+    import types
+
+    moon = _bucket("moon", "替我看月亮", "回家路上拍了月亮，说你看不到我帮你看。", ["月亮"])
+    xhs = _bucket("xhs", "咖啡店种草", "在小红书看到一家不错的咖啡店。", ["小红书", "咖啡店"])
+    filler = [_bucket(f"f_{i}", f"杂事{i}", f"第{i}件不相干的事。", []) for i in range(80)]
+    pool = [moon, xhs] + filler
+
+    class _FakeClient:
+        def __init__(self, reply="", delay=0.0):
+            self._reply = reply
+            self._delay = delay
+            self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=self._create))
+
+        def with_options(self, **kw):
+            return self
+
+        async def _create(self, **kw):
+            if self._delay:
+                await asyncio.sleep(self._delay)
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=self._reply))]
+            )
+
+    class _FakeDehy:
+        def __init__(self, reply="", delay=0.0):
+            self.api_available = True
+            self.model = "deepseek-chat"
+            self.client = _FakeClient(reply=reply, delay=delay)
+
+    class _FakeEmbed:
+        def __init__(self, res):
+            self.enabled = True
+            self._res = res
+
+        async def search_similar(self, query, top_k=15, timeout=None):
+            return self._res
+
+    # 1) 语义联想被裁判选中
+    out_pick = await recall.select_recall(
+        "这杯拿铁好好喝可惜你喝不到", pool, datetime.now(),
+        embedding_engine=_FakeEmbed([("moon", 0.78)]),
+        dehydrator=_FakeDehy('{"pick":"0"}'),
+    )
+    assert out_pick["reason"] == "judge_ok" and out_pick["pick"]["id"] == "moon"
+
+    # 2) 边角 3 字标签撞词被裁判拒掉
+    out_reject = await recall.select_recall(
+        "刚刷小红书看到一个搞笑猫咪视频", pool, datetime.now(),
+        embedding_engine=_FakeEmbed([]),
+        dehydrator=_FakeDehy('{"pick":null}'),
+    )
+    assert out_reject["pick"] is None and out_reject["reason"] == "judge_none"
+
+    # 3) 裁判超时时不泄露未经裁判的纯向量候选
+    out_timeout = await recall.select_recall(
+        "随便聊聊今天天气", pool, datetime.now(),
+        embedding_engine=_FakeEmbed([("moon", 0.75)]),
+        dehydrator=_FakeDehy('{"pick":"0"}', delay=0.5),
+        judge_timeout=0.05,
+    )
+    assert out_timeout["pick"] is None and out_timeout["reason"] == "judge_error_empty"

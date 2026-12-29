@@ -1005,21 +1005,22 @@ async def _breath_impl(
     # 真实库实测(410 条、gemini-embedding-001,20 个查询):0.5 形同虚设 —— 任何查询都有 430~447 个桶过线,
     # 库里真没有的事(「她养的狗」「搬家」)也照样拿满 5 条「语义关联」,几乎永远到不了「未找到相关记忆」。
     # 真没有的事最高分 0.56~0.69;真有的事(含换说法)大多 0.70~0.81。量法见 INTERNALS 3.3.1。
-    # 2026-12-25 改进:
+    # 2026-12-25 / 2026-12-29 改进:
     #   1) 复用上面已算好的 vector_results,不再重复调 API;
     #   2) 过滤已归档/feel 桶(它们本就不该混进普通检索);
-    #   3) 融合排序:双通道同时命中的加分,纯向量高分不再硬塞队尾被 max_results=5 切掉,
-    #      并对 resolved / denied 应用与关键词通道相同的降权。
+    #   3) 校准双通道分数尺子:纯向量刚过放行线(0.71)只给 ~52 分,绝不把 65~80 分的精准关键词
+    #      挤出前 5;只有极高语义相关(0.85+)才能按重要度融合进前排;双通道同命中再额外加分。
     vector_sim_map = {bid: sim for bid, sim in vector_results}
     for b in matches:
         sim = vector_sim_map.get(b["id"], 0.0)
         if sim > VECTOR_MIN_SIM and int(b["metadata"].get("denied", 0) or 0) == 0:
-            b["score"] = round(min(100.0, b.get("score", 0.0) + (sim - VECTOR_MIN_SIM) * 30.0), 2)
+            b["score"] = round(min(100.0, b.get("score", 0.0) + (sim - VECTOR_MIN_SIM) * 50.0), 2)
 
     matched_ids = {b["id"] for b in matches}
     archive_prefix = os.path.abspath(bucket_mgr.archive_dir) + os.sep
     feel_prefix = os.path.abspath(bucket_mgr.feel_dir) + os.sep
     domain_filter_set = {d.lower() for d in domain_filter} if domain_filter else None
+    sim_span = max(0.05, 1.0 - VECTOR_MIN_SIM)
     for bucket_id, sim_score in vector_results[:fetch_limit]:
         if bucket_id in matched_ids or sim_score <= VECTOR_MIN_SIM:
             continue
@@ -1038,7 +1039,9 @@ async def _breath_impl(
             b_domains = {str(d).lower() for d in (meta.get("domain") or [])}
             if b_domains and not (b_domains & domain_filter_set):
                 continue
-        vec_score = sim_score * 100.0
+        sem_norm = min(1.0, (sim_score - VECTOR_MIN_SIM) / sim_span)
+        imp_norm = max(1, min(10, int(meta.get("importance", 5) or 5))) / 10.0
+        vec_score = min(98.0, 48.0 + sem_norm * 48.0 + imp_norm * 6.0)
         if meta.get("resolved", False):
             vec_score *= 0.3
         denied_n = int(meta.get("denied", 0) or 0)
@@ -2966,10 +2969,17 @@ async def api_search(request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-# ---- 自动浮现(2026-09-30):shim 每句话前来问「有没有一件相关的旧事」 ----
-# 挑选逻辑在 recall.py(只读、宁可空手、只信稀有词,理由写在那个文件开头)。
+# ---- 自动浮现(2026-09-30初版 / 2026-12-29升级混合召回+小模型裁判):shim 每句话前来问「有没有一件相关的旧事」 ----
+# 挑选逻辑在 recall.py(只读、宁可空手、纯闲聊秒跳过、词元IDF+向量粗筛后由小模型终判,超时安全回退)。
 # 鉴权:环境变量 OMBRE_RECALL_TOKEN,shim 带 `Authorization: Bearer <它>`。
 # **不设 = 这条口子关着(404)**,部署完零行为变化。和面板那套 cookie 鉴权无关,shim 没有 cookie。
+# 旋钮(均可选):
+#   OMBRE_RECALL_JUDGE=1|0            开关小模型裁判(默认 1;设 0 立刻回退纯规则)
+#   OMBRE_RECALL_USE_EMBEDDING=1|0    开关向量粗筛通道(默认 1;仅裁判开启时生效)
+#   OMBRE_RECALL_JUDGE_MODEL          裁判专用模型(留空复用 dehydrator.model)
+#   OMBRE_RECALL_JUDGE_TIMEOUT        裁判超时秒数(默认 1.2)
+#   OMBRE_RECALL_EMBED_TIMEOUT        向量超时秒数(默认 0.75)
+#   OMBRE_RECALL_VECTOR_MIN_SIM       向量进候选池的最低相似度(默认 0.68)
 @mcp.custom_route("/api/recall", methods=["GET"])
 async def api_recall(request):
     from starlette.responses import JSONResponse
@@ -2984,6 +2994,8 @@ async def api_recall(request):
     query = _recall.clean_query((request.query_params.get("q", "") or "")[:2000])   # 去掉桥写的贴纸/图片/语气那些
     if len(query) < 2:
         return JSONResponse({"pick": None, "reason": "empty_query", "candidates": []})
+    if _recall.is_chitchat_only(query):
+        return JSONResponse({"pick": None, "reason": "chitchat", "candidates": []})
 
     def _num(name, default, lo, hi):
         try:
@@ -2991,21 +3003,42 @@ async def api_recall(request):
         except (TypeError, ValueError):
             return default
 
+    def _env_flag(name, default=True):
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            return default
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+
     max_chars = int(_num("n", 240, 60, 800))
     min_age = _num("min_age_hours", 24, 0, 24 * 30)
     exclude = [x for x in request.query_params.get("exclude", "").split(",") if x.strip()]
+    use_judge = _env_flag("OMBRE_RECALL_JUDGE", True)
+    use_embed = _env_flag("OMBRE_RECALL_USE_EMBEDDING", True)
+    judge_model = os.environ.get("OMBRE_RECALL_JUDGE_MODEL", "").strip() or None
+    judge_timeout = _env_float("OMBRE_RECALL_JUDGE_TIMEOUT", 1.2)
+    embed_timeout = _env_float("OMBRE_RECALL_EMBED_TIMEOUT", 0.75)
+    vec_min_sim = _env_float("OMBRE_RECALL_VECTOR_MIN_SIM", 0.68)
     try:
         all_buckets = await bucket_mgr.list_all(include_archive=False)
-        # search() 不 touch,只读;跳过向量预筛(用不上,还每句多调一次 embedding API);全库只读一遍
-        # 2026-12-25: limit 不再写死 20,防「老公/今天」等常见标签把真正命中稀有词的老桶挤出前 20
-        matches = await bucket_mgr.search(
-            query, limit=max(20, len(all_buckets)), use_embedding=False, all_buckets=all_buckets
+        out = await _recall.select_recall(
+            query,
+            all_buckets,
+            datetime.now(),
+            bucket_mgr=bucket_mgr,
+            embedding_engine=embedding_engine,
+            dehydrator=dehydrator,
+            min_age_hours=min_age,
+            max_chars=max_chars,
+            exclude_ids=exclude,
+            is_expired=_is_expired,
+            use_judge=use_judge,
+            use_embedding=use_embed,
+            judge_model=judge_model,
+            judge_timeout=judge_timeout,
+            embed_timeout=embed_timeout,
+            vector_min_sim=vec_min_sim,
+            strip_fn=strip_wikilinks,
         )
-        for b in matches:
-            b["content"] = strip_wikilinks(b.get("content", ""))
-        out = _recall.pick(query, matches, all_buckets, datetime.now(),
-                           min_age_hours=min_age, max_chars=max_chars,
-                           exclude_ids=exclude, is_expired=_is_expired)
         return JSONResponse(out)
     except Exception as e:
         logger.warning(f"recall failed / 自动浮现查询失败: {e}")

@@ -20,9 +20,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
 import math
 import re
 from datetime import datetime, timedelta
+
+logger = logging.getLogger("ombre_brain.recall")
+
+# Optional Chinese segmentation (installed in Docker/CI via requirements.txt)
+try:
+    import jieba as _jieba
+    _jieba.setLogLevel(logging.WARNING)
+except Exception:  # pragma: no cover
+    _jieba = None
 
 # 稀有词的门槛:出现在 ≤ min(RARE_MAX, max(RARE_MIN, 全库桶数 × RARE_RATIO)) 条记忆里。
 # 2026-12-25 收紧并封顶:原 5% 随库增长越来越松(379 条时放行到 19,把「依赖/脆弱/认错/工作/设计」
@@ -243,12 +255,11 @@ def pick(query: str, matches: list[dict], all_buckets: list[dict], now: datetime
             candidates.append({"id": b["id"], "name": meta.get("name", b["id"]),
                                "score": b.get("score", 0), "rare": rare, "overlap": overlap, "skip": why})
         if not why:
-            min_df = min((df.get(r, limit) for r in rare), default=limit)
-            eligible.append((overlap, len(rare), -min_df, -len(eligible), b, rare))
+            eligible.append((overlap, len(rare), -len(eligible), b, rare))
     # 合格的里面:先比桶名跟她这句话重合多少(见 name_overlap),再比命中几个稀有词、词有多稀有,一样再按 search() 原来的顺序。
     chosen = None
     if eligible:
-        _, _, _, _, b, rare = max(eligible, key=lambda e: (e[0], e[1], e[2], e[3]))
+        _, _, _, b, rare = max(eligible, key=lambda e: (e[0], e[1], e[2]))
         chosen = (b, rare)
     if chosen is None:
         reason = "empty" if not matches else "no_trusted_hit"
@@ -263,3 +274,437 @@ def pick(query: str, matches: list[dict], all_buckets: list[dict], now: datetime
         "reason": "ok",
         "candidates": candidates,
     }
+
+
+# ============================================================
+# 2026-12-29: 混合召回 + 小模型裁判(借鉴 Callback_DLC 思路,自研实现)
+#
+#   1. 纯闲聊秒跳过(is_chitchat_only):零 API 调用、毫秒返回;
+#   2. 双路粗筛(build_candidates):中文切词/IDF(覆盖标题/标签/正文) + 语义向量轮流提名,
+#      最多 5 条候选,彻底解决「换个说法找不到 / 标签太长对不上 / 常提主题被封杀」;
+#   3. 小模型快判(judge_candidates):最多选 0 或 1 条,凑巧撞词/寒暄/笼统情绪一律选空,
+#      超时或异常安全回退到严格规则 pick(),绝不乱弹。
+# ============================================================
+
+_CJK_RUN_RE = re.compile(r"[\u3400-\u9fff]+")
+_ASCII_TOK_RE = re.compile(r"[a-z0-9_'-]{2,}")
+_FILLER_CHARS = set(
+    "的了在是我你他她它们和跟与把被给让就都也还很太好真挺超蛮去来看说想要会能过着个这那"
+    "一有没不吗呢啊呀吧啦哦嗯嘛哈呵嘿呜唉噢哇呐呗喔哟呀呀"
+)
+_LEXICAL_STOP = STOP_WORDS | {
+    "这个", "那个", "一个", "一些", "一点", "一下", "什么", "怎么", "为什么", "哪里", "时候",
+    "感觉", "觉得", "好像", "其实", "但是", "因为", "所以", "如果", "虽然", "然后", "而且",
+    "不过", "只是", "就是", "还是", "或者", "已经", "可以", "应该", "没有", "不是", "不会",
+    "不能", "不要", "知道", "干嘛", "怎么了", "没事", "好的", "可以", "行吧", "嗯嗯", "哈哈",
+    "有点", "一天", "一下", "好多", "超级", "真的", "特别", "非常", "比较", "挺好", "还好",
+}
+
+RECALL_JUDGE_SYSTEM = (
+    "你是记忆召回裁判。对比用户当前这句话与每条候选旧事，决定是否自动附上一条旧事，最多选 0 或 1 条。\n"
+    '只返回纯 JSON：{"pick":null} 或 {"pick":"0"}（编号必须来自候选列表）。\n'
+    "选空：用户只是寒暄、撒娇、发牢骚、道晚安、想安静、随便聊聊，或旧事只是碰巧撞了一个词/笼统情绪，提起会显突兀。\n"
+    "选中：旧事与用户此刻说的是同一件具体事、同一个具体人/物/约定，或明显呼应的相似处境，自然接住能帮上忙。\n"
+    "宁可空手，绝不硬凑。"
+)
+
+
+_SPLIT_PHRASES = sorted(
+    {
+        "今天", "昨天", "明天", "现在", "刚才", "上次", "那次", "以前", "之前", "时候",
+        "我们", "你们", "他们", "她们", "一起", "一下", "一点", "一个", "一些",
+        "这个", "那个", "什么", "怎么", "为什么", "哪里", "就是", "因为", "所以",
+        "但是", "如果", "虽然", "然后", "而且", "不过", "只是", "还是", "或者",
+        "已经", "可以", "应该", "没有", "不是", "不会", "不能", "不要", "有点",
+        "真的", "特别", "非常", "比较", "感觉", "觉得", "好像", "其实",
+    },
+    key=len,
+    reverse=True,
+)
+
+
+def extract_tokens(text: str) -> list[str]:
+    """抽取用于混合召回的有意义词元(中文词/二字词 + 英文词),过滤停用词与语气助词。"""
+    q = (text or "").strip().lower()
+    if not q:
+        return []
+    tokens: list[str] = []
+    for tok in _ASCII_TOK_RE.findall(q):
+        if tok not in _LEXICAL_STOP:
+            tokens.append(tok)
+
+    # 先按高频连接词/时间词切开,避免产生跨词废片(如「团子今天」→「子今」)
+    q_split = q
+    for ph in _SPLIT_PHRASES:
+        if ph in q_split:
+            q_split = q_split.replace(ph, " ")
+
+    for run in _CJK_RUN_RE.findall(q_split):
+        if len(run) < 2:
+            continue
+        # 去掉纯语气助词
+        if all(c in _FILLER_CHARS for c in run):
+            continue
+        if len(run) <= 3:
+            cleaned = run.strip("".join(_FILLER_CHARS))
+            if len(cleaned) >= 2 and cleaned not in _LEXICAL_STOP:
+                tokens.append(cleaned)
+            continue
+        if _jieba is not None:
+            for seg in _jieba.lcut_for_search(run):
+                seg = seg.strip()
+                if len(seg) >= 2 and seg not in _LEXICAL_STOP and not all(c in _FILLER_CHARS for c in seg):
+                    tokens.append(seg)
+        else:
+            # 无 jieba 时的纯标准库退路:按停用虚字切段,再取 2-3 字块或二字词
+            chunks: list[str] = []
+            buf: list[str] = []
+            for ch in run:
+                if ch in _FILLER_CHARS:
+                    if buf:
+                        chunks.append("".join(buf))
+                        buf = []
+                else:
+                    buf.append(ch)
+            if buf:
+                chunks.append("".join(buf))
+            for part in chunks:
+                if len(part) < 2:
+                    continue
+                if len(part) <= 3:
+                    if part not in _LEXICAL_STOP:
+                        tokens.append(part)
+                else:
+                    if part not in _LEXICAL_STOP:
+                        for i in range(len(part) - 1):
+                            bg = part[i:i + 2]
+                            if bg not in _LEXICAL_STOP:
+                                tokens.append(bg)
+    return list(dict.fromkeys(tokens))
+
+
+def is_chitchat_only(query: str) -> bool:
+    """判断一句话清洗后是否纯粹是寒暄/情绪/口头语,没有具体事件线索(0ms 跳过 API)。"""
+    q = (query or "").strip().lower()
+    if len(q) < 2:
+        return True
+    if q in _LEXICAL_STOP:
+        return True
+    # 如果包含完整停用词,把它们剥掉后再看剩不剩具体词元
+    residual = q
+    for sw in sorted(_LEXICAL_STOP, key=len, reverse=True):
+        if len(sw) >= 2 and sw in residual:
+            residual = residual.replace(sw, " ")
+    tokens = extract_tokens(residual)
+    return len(tokens) == 0
+
+
+def _token_in_text(token: str, text_lower: str) -> bool:
+    if _ASCII_WORD_RE.match(token):
+        return re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", text_lower) is not None
+    return token in text_lower
+
+
+def build_candidates(
+    query: str,
+    all_buckets: list[dict],
+    now: datetime,
+    *,
+    min_age_hours: float = 24,
+    max_chars: int = 240,
+    exclude_ids=(),
+    is_expired=None,
+    vector_results: list[tuple[str, float]] | None = None,
+    vector_min_sim: float = 0.68,
+    max_candidates: int = 5,
+    strip_fn=None,
+) -> list[dict]:
+    """混合候选粗筛:Arm A(本地中文词/IDF + 标签/标题)与 Arm B(语义向量)轮流提名,去重后取前 max_candidates 条。"""
+    exclude = set(exclude_ids or ())
+    n_buckets = max(1, len(all_buckets))
+    df = WordDF(all_buckets)
+    r_limit = rare_limit(len(all_buckets))
+    # 放宽 IDF 候选上限,让常聊的真实主题(比如 df=16~30)也能进入裁判候选池
+    specific_cap = max(25, math.ceil(n_buckets * 0.12))
+
+    eligible_by_id: dict[str, dict] = {}
+    for b in all_buckets:
+        bid = b.get("id")
+        if not bid or bid in exclude:
+            continue
+        meta = b.get("metadata", {})
+        if excluded_reason(meta, now, min_age_hours, is_expired):
+            continue
+        eligible_by_id[bid] = b
+
+    if not eligible_by_id:
+        return []
+
+    q_tokens = extract_tokens(query)
+    # --- Arm A: Lexical IDF + rare tags across name/tags/content ---
+    lexical_scored = []
+    for bid, b in eligible_by_id.items():
+        meta = b.get("metadata", {})
+        name = str(meta.get("name", ""))
+        name_l = name.lower()
+        tags = [str(t) for t in (meta.get("tags") or [])]
+        tags_l = " ".join(tags).lower()
+        raw_content = str(b.get("content", ""))
+        body = strip_fn(raw_content) if strip_fn else raw_content
+        body_l = body[:1800].lower()
+
+        rare = rare_tags_in(query, tags, df, r_limit)
+        matched_terms: list[str] = list(rare)
+        seen_terms = set(rare)
+        idf_score = 0.0
+        has_specific = bool(rare)
+
+        for tok in q_tokens:
+            in_name = _token_in_text(tok, name_l)
+            in_tags = _token_in_text(tok, tags_l)
+            in_body = _token_in_text(tok, body_l)
+            if not (in_name or in_tags or in_body):
+                continue
+            tok_df = df.get(tok, 0)
+            idf = math.log1p(n_buckets / (1.0 + tok_df))
+            if tok_df <= specific_cap:
+                has_specific = True
+            field_boost = 2.2 if in_name else (1.5 if in_tags else 1.0)
+            idf_score += idf * field_boost
+            if tok not in seen_terms:
+                matched_terms.append(tok)
+                seen_terms.add(tok)
+
+        if not matched_terms:
+            continue
+        # 至少命中 1 个较具体的词,或同时命中 >=2 个词,防单靠极泛词把无关旧事拉进候选
+        if not has_specific and len(matched_terms) < 2:
+            continue
+
+        overlap = name_overlap(query, name, matched_terms)
+        lexical_scored.append((overlap, idf_score, len(rare), bid, matched_terms, body))
+
+    lexical_scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    lex_by_id = {x[3]: x for x in lexical_scored[: max_candidates * 3]}
+    lex_order = [x[3] for x in lexical_scored[: max_candidates * 3]]
+
+    # --- Arm B: Semantic vector hits ---
+    vec_sim_by_id: dict[str, float] = {}
+    vec_order: list[str] = []
+    for bid, sim in (vector_results or []):
+        if bid in eligible_by_id and sim >= vector_min_sim and bid not in vec_sim_by_id:
+            vec_sim_by_id[bid] = float(sim)
+            vec_order.append(bid)
+            if len(vec_order) >= max_candidates * 3:
+                break
+
+    # --- Interleave Arm A & Arm B (deduped by bucket_id) ---
+    merged_ids: list[str] = []
+    seen_ids: set[str] = set()
+    arms = [lex_order, vec_order]
+    max_len = max((len(a) for a in arms), default=0)
+    for idx in range(max_len):
+        for arm in arms:
+            if idx >= len(arm):
+                continue
+            bid = arm[idx]
+            if bid not in seen_ids:
+                seen_ids.add(bid)
+                merged_ids.append(bid)
+                if len(merged_ids) >= max_candidates:
+                    break
+        if len(merged_ids) >= max_candidates:
+            break
+
+    shortlist: list[dict] = []
+    for bid in merged_ids:
+        b = eligible_by_id[bid]
+        meta = b.get("metadata", {})
+        raw_content = str(b.get("content", ""))
+        body = lex_by_id[bid][5] if bid in lex_by_id else (strip_fn(raw_content) if strip_fn else raw_content)
+        matched = lex_by_id[bid][4][:4] if bid in lex_by_id else ["语义联想"]
+        sim = vec_sim_by_id.get(bid, 0.0)
+        lex_score = round(lex_by_id[bid][1], 2) if bid in lex_by_id else 0.0
+        source = "both" if (bid in lex_by_id and bid in vec_sim_by_id) else ("lexical" if bid in lex_by_id else "vector")
+        score = round(max(sim * 100.0, min(95.0, 50.0 + lex_score * 5.0)), 2)
+        shortlist.append({
+            "id": bid,
+            "name": str(meta.get("name", bid)),
+            "created": str(meta.get("created", ""))[:10],
+            "score": score,
+            "rare": matched,
+            "excerpt": excerpt(body, max_chars),
+            "judge_excerpt": excerpt(body, 160),
+            "source": source,
+            "sim": round(sim, 3),
+        })
+    return shortlist
+
+
+def parse_judge_choice(raw: str, valid_ids: set[str]) -> tuple[str, str | None]:
+    """严格解析小模型裁判 JSON。返回 ('pick', id) / ('none', None) / ('invalid', None)。"""
+    text = str(raw or "").strip()
+    if not text:
+        return "invalid", None
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I).strip()
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return "invalid", None
+    if not isinstance(data, dict) or "pick" not in data:
+        return "invalid", None
+    choice = data.get("pick")
+    if choice is None or choice == "":
+        return "none", None
+    if isinstance(choice, int) and not isinstance(choice, bool):
+        choice = str(choice)
+    if isinstance(choice, str) and choice in valid_ids:
+        return "pick", choice
+    return "invalid", None
+
+
+async def judge_candidates(
+    query: str,
+    shortlist: list[dict],
+    dehydrator,
+    *,
+    model: str | None = None,
+    timeout: float = 1.2,
+) -> dict:
+    """用小模型对候选列表做最终裁决(0 或 1 条)。"""
+    if not shortlist or dehydrator is None or not getattr(dehydrator, "api_available", False):
+        return {"status": "unavailable", "chosen": None, "error": None}
+    client = getattr(dehydrator, "client", None)
+    use_model = model or getattr(dehydrator, "model", "")
+    if client is None or not use_model:
+        return {"status": "unavailable", "chosen": None, "error": None}
+
+    items = [
+        {"id": str(i), "name": c["name"], "date": c["created"], "excerpt": c["judge_excerpt"]}
+        for i, c in enumerate(shortlist)
+    ]
+    user_msg = json.dumps({"query": query[:300], "candidates": items}, ensure_ascii=False)
+    try:
+        req_client = client.with_options(timeout=timeout, max_retries=0) if hasattr(client, "with_options") else client
+        coro = req_client.chat.completions.create(
+            model=use_model,
+            messages=[
+                {"role": "system", "content": RECALL_JUDGE_SYSTEM},
+                {"role": "user", "content": user_msg},
+            ],
+            max_tokens=40,
+            temperature=0.0,
+        )
+        response = await asyncio.wait_for(coro, timeout=timeout + 0.15)
+        raw = response.choices[0].message.content if getattr(response, "choices", None) else ""
+    except Exception as exc:
+        logger.warning(f"Recall judge failed/timeout: {type(exc).__name__}: {exc}")
+        return {"status": "error", "chosen": None, "error": type(exc).__name__}
+
+    valid_ids = {str(i) for i in range(len(shortlist))}
+    kind, picked_id = parse_judge_choice(raw, valid_ids)
+    if kind == "pick" and picked_id is not None:
+        return {"status": "ok", "chosen": shortlist[int(picked_id)], "error": None}
+    if kind == "none":
+        return {"status": "none", "chosen": None, "error": None}
+    return {"status": "error", "chosen": None, "error": "invalid_json"}
+
+
+async def select_recall(
+    query: str,
+    all_buckets: list[dict],
+    now: datetime,
+    *,
+    bucket_mgr=None,
+    embedding_engine=None,
+    dehydrator=None,
+    min_age_hours: float = 24,
+    max_chars: int = 240,
+    exclude_ids=(),
+    is_expired=None,
+    use_judge: bool = True,
+    use_embedding: bool = True,
+    judge_model: str | None = None,
+    judge_timeout: float = 1.2,
+    embed_timeout: float = 0.75,
+    vector_min_sim: float = 0.68,
+    max_candidates: int = 5,
+    strip_fn=None,
+) -> dict:
+    """自动浮现总入口:
+    - 闲聊直接 0ms 空手返回;
+    - 开启小模型裁判且有 API key 时:双路粗筛(词元 IDF + 向量) → 小模型终判(0 或 1 条),超时安全回退到严格规则 pick();
+    - 关闭裁判或无 API key 时:沿用纯本地严格规则 pick()。"""
+    if is_chitchat_only(query):
+        return {"pick": None, "reason": "chitchat", "candidates": []}
+
+    judge_ready = bool(use_judge and dehydrator is not None and getattr(dehydrator, "api_available", False))
+
+    if judge_ready:
+        vector_results: list[tuple[str, float]] = []
+        if use_embedding and embedding_engine is not None and getattr(embedding_engine, "enabled", False):
+            try:
+                vector_results = await asyncio.wait_for(
+                    embedding_engine.search_similar(query, top_k=15, timeout=embed_timeout),
+                    timeout=embed_timeout + 0.15,
+                )
+            except Exception as exc:
+                logger.warning(f"Recall vector search skipped/timeout: {type(exc).__name__}: {exc}")
+
+        shortlist = build_candidates(
+            query,
+            all_buckets,
+            now,
+            min_age_hours=min_age_hours,
+            max_chars=max_chars,
+            exclude_ids=exclude_ids,
+            is_expired=is_expired,
+            vector_results=vector_results,
+            vector_min_sim=vector_min_sim,
+            max_candidates=max_candidates,
+            strip_fn=strip_fn,
+        )
+        if not shortlist:
+            return {"pick": None, "reason": "no_candidates", "candidates": []}
+
+        verdict = await judge_candidates(
+            query, shortlist, dehydrator, model=judge_model, timeout=judge_timeout
+        )
+        obs_cands = [
+            {"id": c["id"], "name": c["name"], "score": c["score"], "rare": c["rare"], "source": c["source"], "skip": ""}
+            for c in shortlist[:3]
+        ]
+        if verdict["status"] == "ok" and verdict["chosen"]:
+            c = verdict["chosen"]
+            return {
+                "pick": {
+                    "id": c["id"], "name": c["name"], "created": c["created"],
+                    "score": c["score"], "rare": c["rare"], "excerpt": c["excerpt"],
+                },
+                "reason": "judge_ok",
+                "candidates": obs_cands,
+            }
+        if verdict["status"] == "none":
+            for oc in obs_cands:
+                oc["skip"] = "judge_none"
+            return {"pick": None, "reason": "judge_none", "candidates": obs_cands}
+        # 裁判超时或返回异常:只回退到严格规则 pick(),绝不把未经裁判的纯向量候选放出去
+
+    # 严格规则路径(关闭裁判 / 无 API key / 裁判超时兜底)
+    if bucket_mgr is not None:
+        matches = await bucket_mgr.search(
+            query, limit=max(20, len(all_buckets)), use_embedding=False, all_buckets=all_buckets
+        )
+        if strip_fn:
+            matches = [{**b, "content": strip_fn(b.get("content", ""))} for b in matches]
+    else:
+        matches = [{**b, "content": strip_fn(b.get("content", ""))} for b in all_buckets] if strip_fn else all_buckets
+    out = pick(
+        query, matches, all_buckets, now,
+        min_age_hours=min_age_hours, max_chars=max_chars,
+        exclude_ids=exclude_ids, is_expired=is_expired,
+    )
+    if judge_ready:
+        out["reason"] = "fallback_ok" if out["pick"] else "judge_error_empty"
+    return out
