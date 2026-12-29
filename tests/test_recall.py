@@ -351,14 +351,29 @@ def test_new_stop_words_never_trigger(word):
 
 # ---------------- 2026-12-29 混合召回 + 小模型裁判(借鉴 Callback_DLC 思路)----------------
 
-@pytest.mark.parametrize("text", ["在吗", "哈哈哈哈哈哈", "晚安", "今天好累啊", "我到家了", "今天好开心呀", "有点难过"])
+@pytest.mark.parametrize("text", [
+    "在吗", "哈哈哈哈哈哈", "晚安", "今天好累啊", "我到家了", "今天好开心呀", "有点难过",
+    "你爱我吗", "吃饭了没", "想你宝贝", "你awaken啦",
+])
 def test_chitchat_fast_gate(text):
     assert recall.is_chitchat_only(text)
 
 
-@pytest.mark.parametrize("text", ["阿蟹今天被我压扁了", "鼻炎又犯了好难受", "明天去买Mac", "这杯拿铁可惜你喝不到"])
+@pytest.mark.parametrize("text", [
+    "阿蟹今天被我压扁了", "鼻炎又犯了好难受", "明天去买Mac", "这杯拿铁可惜你喝不到",
+    "头好痛啊", "胃今天好痛", "腰好酸啊", "猫今天吐了", "今天去工作室", "今天有个job面试",
+])
 def test_non_chitchat_passes_gate(text):
     assert not recall.is_chitchat_only(text)
+
+
+def test_degree_bridge_and_compound_words_extracted():
+    """单字部位+好/今天+单字症状应折叠出双字症状词元,且复合词不被停用词硬抠劈碎。"""
+    assert "头痛" in recall.extract_tokens("头好痛啊")
+    assert "胃痛" in recall.extract_tokens("胃今天好痛")
+    assert "腰酸" in recall.extract_tokens("腰好酸啊")
+    assert "工作室" in recall.extract_tokens("今天去工作室")
+    assert "job" in recall.extract_tokens("今天有个job面试")
 
 
 def test_build_candidates_recovers_long_tags_and_frequent_topics():

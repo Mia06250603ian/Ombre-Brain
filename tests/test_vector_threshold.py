@@ -192,3 +192,32 @@ async def test_embedding_cache_invalidates_on_write_and_delete(tmp_path):
     assert ee._vec_cache is None
     r3 = await ee.search_similar("hello", top_k=2)
     assert all(bid != "b3" for bid, _ in r3)
+    await ee.aclose()
+
+
+@pytest.mark.asyncio
+async def test_embedding_reuses_http_client_and_jieba_filters_stop_chars(tmp_path, monkeypatch):
+    """2026-12-29: Google 原生向量模式复用同一事件循环的长连接;jieba 分词过滤纯虚词片段。"""
+    import types
+    import bucket_manager as bm_mod
+    from embedding_engine import EmbeddingEngine
+
+    ee = EmbeddingEngine({
+        "buckets_dir": str(tmp_path),
+        "embedding": {"enabled": True, "api_key": "test-key", "model": "gemini-embedding-001"},
+    })
+    c1 = ee._get_http_client()
+    c2 = ee._get_http_client()
+    assert c1 is c2 and not c1.is_closed
+    await ee.aclose()
+    c3 = ee._get_http_client()
+    assert c3 is not c1 and not c3.is_closed
+    await ee.aclose()
+
+    fake_jieba = types.SimpleNamespace(
+        lcut_for_search=lambda s: ["牙疼", "去看", "看了", "给我", "牙医"]
+    )
+    monkeypatch.setattr(bm_mod, "_jieba", fake_jieba)
+    terms = bm_mod.extract_search_terms("牙疼去看牙医")
+    assert "牙疼" in terms and "牙医" in terms
+    assert "去看" not in terms and "看了" not in terms and "给我" not in terms

@@ -298,7 +298,12 @@ _LEXICAL_STOP = STOP_WORDS | {
     "不过", "只是", "就是", "还是", "或者", "已经", "可以", "应该", "没有", "不是", "不会",
     "不能", "不要", "知道", "干嘛", "怎么了", "没事", "好的", "可以", "行吧", "嗯嗯", "哈哈",
     "有点", "一天", "一下", "好多", "超级", "真的", "特别", "非常", "比较", "挺好", "还好",
+    "爱我", "想我", "喜欢你", "喜欢我",
 }
+_MAX_STOP_LEN = max(len(w) for w in _LEXICAL_STOP)
+_DEGREE_BRIDGE_RE = re.compile(
+    r"([\u3400-\u9fff])(?:今天|昨天|刚才|现在|最近|一直|总是|老是|又|也|都|还)*(?:好|很|太|真|挺|超|特别|非常|有点)+([\u3400-\u9fff])"
+)
 
 RECALL_JUDGE_SYSTEM = (
     "你是记忆召回裁判。对比用户当前这句话与每条候选旧事，决定是否自动附上一条旧事，最多选 0 或 1 条。\n"
@@ -380,7 +385,32 @@ def extract_tokens(text: str) -> list[str]:
                             bg = part[i:i + 2]
                             if bg not in _LEXICAL_STOP:
                                 tokens.append(bg)
+    # 折叠「头好痛 / 胃今天好痛 / 腰好酸 / 牙好疼」中间的程度与时间副词,保留双字症状/动作词元
+    for m in _DEGREE_BRIDGE_RE.finditer(q):
+        c1, c2 = m.group(1), m.group(2)
+        if c1 not in _FILLER_CHARS and c2 not in _FILLER_CHARS:
+            pair = c1 + c2
+            if pair not in _LEXICAL_STOP:
+                tokens.append(pair)
+
     return list(dict.fromkeys(tokens))
+
+
+def _cjk_covered_by_chitchat(run: str) -> bool:
+    """动态规划判断一段连续中文是否 100% 由停用词与语气虚字拼成(绝不硬抠子串劈碎「工作室」或吞掉「头好痛」)。"""
+    n = len(run)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for i in range(n):
+        if not dp[i]:
+            continue
+        if run[i] in _FILLER_CHARS:
+            dp[i + 1] = True
+        upper = min(n, i + _MAX_STOP_LEN)
+        for j in range(i + 1, upper + 1):
+            if run[i:j] in _LEXICAL_STOP:
+                dp[j] = True
+    return dp[n]
 
 
 def is_chitchat_only(query: str) -> bool:
@@ -390,13 +420,15 @@ def is_chitchat_only(query: str) -> bool:
         return True
     if q in _LEXICAL_STOP:
         return True
-    # 如果包含完整停用词,把它们剥掉后再看剩不剩具体词元
-    residual = q
-    for sw in sorted(_LEXICAL_STOP, key=len, reverse=True):
-        if len(sw) >= 2 and sw in residual:
-            residual = residual.replace(sw, " ")
-    tokens = extract_tokens(residual)
-    return len(tokens) == 0
+    # 英文/数字词元整词判断(防 "ob" 把 "job" 从中间挖断)
+    for tok in _ASCII_TOK_RE.findall(q):
+        if tok not in _LEXICAL_STOP:
+            return False
+    cjk_runs = _CJK_RUN_RE.findall(q)
+    for run in cjk_runs:
+        if not _cjk_covered_by_chitchat(run):
+            return False
+    return True
 
 
 def _token_in_text(token: str, text_lower: str) -> bool:
@@ -570,7 +602,7 @@ async def judge_candidates(
     dehydrator,
     *,
     model: str | None = None,
-    timeout: float = 1.2,
+    timeout: float = 0.75,
 ) -> dict:
     """用小模型对候选列表做最终裁决(0 或 1 条)。"""
     if not shortlist or dehydrator is None or not getattr(dehydrator, "api_available", False):
@@ -596,7 +628,7 @@ async def judge_candidates(
             max_tokens=40,
             temperature=0.0,
         )
-        response = await asyncio.wait_for(coro, timeout=timeout + 0.15)
+        response = await asyncio.wait_for(coro, timeout=timeout + 0.05)
         raw = response.choices[0].message.content if getattr(response, "choices", None) else ""
     except Exception as exc:
         logger.warning(f"Recall judge failed/timeout: {type(exc).__name__}: {exc}")
@@ -626,8 +658,8 @@ async def select_recall(
     use_judge: bool = True,
     use_embedding: bool = True,
     judge_model: str | None = None,
-    judge_timeout: float = 1.2,
-    embed_timeout: float = 0.75,
+    judge_timeout: float = 0.75,
+    embed_timeout: float = 0.45,
     vector_min_sim: float = 0.68,
     max_candidates: int = 5,
     strip_fn=None,
@@ -647,7 +679,7 @@ async def select_recall(
             try:
                 vector_results = await asyncio.wait_for(
                     embedding_engine.search_similar(query, top_k=15, timeout=embed_timeout),
-                    timeout=embed_timeout + 0.15,
+                    timeout=embed_timeout + 0.05,
                 )
             except Exception as exc:
                 logger.warning(f"Recall vector search skipped/timeout: {type(exc).__name__}: {exc}")
