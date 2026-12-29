@@ -963,10 +963,13 @@ class BucketManager:
                 return 100.0 if q_lower in text_l else 0.0
             if multi_term:
                 avg_terms = sum(_match_piece(t, text_l) for t in terms) / len(terms)
-                # Only allow raw partial_ratio when query has no CJK (long CJK sentences inflate partial_ratio)
                 has_cjk = any('\u4e00' <= c <= '\u9fff' for c in q_lower)
                 if has_cjk:
-                    return avg_terms
+                    # Only allow partial_ratio when at least one term matched (prevents absent-query noise
+                    # while breaking ties like 「我妈生日」→「妈妈的生日」 vs 「她给我过的生日」).
+                    if avg_terms > 0.0:
+                        return max(avg_terms, float(fuzz.partial_ratio(q_lower, text_l)))
+                    return 0.0
                 return max(float(fuzz.partial_ratio(q_lower, text_l)), avg_terms)
             return float(fuzz.partial_ratio(q_lower, text_l))
 
