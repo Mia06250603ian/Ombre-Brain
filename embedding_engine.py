@@ -66,6 +66,7 @@ class EmbeddingEngine:
         self.enabled = bool(self.api_key) and embed_cfg.get("enabled", True)
         self.last_error = ""
         self.last_error_details = {}
+        self._vec_cache = None  # (marker, ids, matrix_or_vecs, is_numpy)
 
         db_path = os.path.join(config["buckets_dir"], "embeddings.db")
         self.db_path = db_path
@@ -124,15 +125,15 @@ class EmbeddingEngine:
             logger.warning(f"Embedding generation failed for {bucket_id}: {e}")
             return False
 
-    async def _generate_embedding(self, text: str) -> list[float]:
+    async def _generate_embedding(self, text: str, timeout: float | None = None) -> list[float]:
         """Call API to generate embedding vector."""
         truncated = text[:2000]
         if self.mode == "google_native":
-            return await self._generate_embedding_google_native(truncated)
+            return await self._generate_embedding_google_native(truncated, timeout=timeout)
         else:
-            return await self._generate_embedding_openai_compat(truncated)
+            return await self._generate_embedding_openai_compat(truncated, timeout=timeout)
 
-    async def _generate_embedding_google_native(self, text: str) -> list[float]:
+    async def _generate_embedding_google_native(self, text: str, timeout: float | None = None) -> list[float]:
         """Call Google's native embedding API with key auth."""
         url = f"{self.base_url}/models/{self.model}:embedContent?key={self.api_key}"
         body = {
@@ -142,7 +143,7 @@ class EmbeddingEngine:
             }
         }
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=timeout or 30.0) as client:
                 response = await client.post(url, json=body)
                 if response.status_code != 200:
                     self.last_error = f"Google API error: {response.status_code}"
@@ -161,10 +162,11 @@ class EmbeddingEngine:
             logger.warning(f"Embedding API call failed: {e}")
             return []
 
-    async def _generate_embedding_openai_compat(self, text: str) -> list[float]:
+    async def _generate_embedding_openai_compat(self, text: str, timeout: float | None = None) -> list[float]:
         """Call OpenAI-compatible embedding API."""
         try:
-            response = await self.client.embeddings.create(
+            client = self.client.with_options(timeout=timeout) if (timeout and hasattr(self.client, "with_options")) else self.client
+            response = await client.embeddings.create(
                 model=self.model,
                 input=text,
             )
@@ -204,6 +206,7 @@ class EmbeddingEngine:
         )
         conn.commit()
         conn.close()
+        self._vec_cache = None
 
     def delete_embedding(self, bucket_id: str):
         """Remove embedding when bucket is deleted."""
@@ -211,6 +214,7 @@ class EmbeddingEngine:
         conn.execute("DELETE FROM embeddings WHERE bucket_id = ?", (bucket_id,))
         conn.commit()
         conn.close()
+        self._vec_cache = None
 
     async def get_embedding(self, bucket_id: str) -> list[float] | None:
         """Retrieve stored embedding for a bucket."""
@@ -230,38 +234,109 @@ class EmbeddingEngine:
                 return None
         return None
 
-    async def search_similar(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
+    def _load_search_cache(self, target_dim: int):
+        """Load and cache unit-normalized vectors in memory, invalidated on DB change."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            marker_row = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM embeddings WHERE model = ?",
+                (self.model,),
+            ).fetchone()
+            marker = (self.model, target_dim, int(marker_row[0] or 0), str(marker_row[1] or ""))
+            if self._vec_cache is not None and self._vec_cache[0] == marker:
+                return self._vec_cache[1], self._vec_cache[2], self._vec_cache[3]
+            if marker[2] == 0:
+                self._vec_cache = (marker, [], None, False)
+                return [], None, False
+            rows = conn.execute(
+                "SELECT bucket_id, embedding FROM embeddings WHERE model = ?",
+                (self.model,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        ids: list[str] = []
+        vecs: list[list[float]] = []
+        for bucket_id, emb_json in rows:
+            try:
+                vec = json.loads(emb_json)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(vec, list) and len(vec) == target_dim:
+                ids.append(bucket_id)
+                vecs.append(vec)
+
+        if not ids:
+            self._vec_cache = (marker, [], None, False)
+            return [], None, False
+
+        try:
+            import numpy as np
+            mat = np.asarray(vecs, dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1)
+            keep = norms > 0
+            if not bool(keep.all()):
+                mat = mat[keep]
+                norms = norms[keep]
+                ids = [bid for bid, ok in zip(ids, keep.tolist()) if ok]
+            if not ids:
+                self._vec_cache = (marker, [], None, False)
+                return [], None, False
+            mat = mat / norms[:, None]
+            self._vec_cache = (marker, ids, mat, True)
+            return ids, mat, True
+        except ImportError:
+            normed: list[list[float]] = []
+            kept_ids: list[str] = []
+            for bid, v in zip(ids, vecs):
+                norm = math.sqrt(sum(x * x for x in v))
+                if norm > 0:
+                    kept_ids.append(bid)
+                    normed.append([x / norm for x in v])
+            self._vec_cache = (marker, kept_ids, normed, False)
+            return kept_ids, normed, False
+
+    async def search_similar(
+        self, query: str, top_k: int = 10, timeout: float | None = None
+    ) -> list[tuple[str, float]]:
         """Search for buckets similar to query text."""
         if not self.enabled:
             return []
 
         try:
-            query_embedding = await self._generate_embedding(query)
+            if timeout is not None:
+                query_embedding = await self._generate_embedding(query, timeout=timeout)
+            else:
+                query_embedding = await self._generate_embedding(query)
             if not query_embedding:
                 return []
         except Exception as e:
             logger.warning(f"Query embedding failed: {e}")
             return []
 
-        conn = sqlite3.connect(self.db_path)
-        rows = conn.execute(
-            "SELECT bucket_id, embedding FROM embeddings WHERE model = ?",
-            (self.model,),
-        ).fetchall()
-        conn.close()
-
-        if not rows:
+        ids, payload, is_numpy = self._load_search_cache(len(query_embedding))
+        if not ids or payload is None:
             return []
 
-        results = []
-        for bucket_id, emb_json in rows:
-            try:
-                stored_embedding = json.loads(emb_json)
-                sim = self._cosine_similarity(query_embedding, stored_embedding)
-                results.append((bucket_id, sim))
-            except (json.JSONDecodeError, Exception):
-                continue
+        if is_numpy:
+            import numpy as np
+            q = np.asarray(query_embedding, dtype=np.float32)
+            q_norm = float(np.linalg.norm(q))
+            if q_norm == 0.0:
+                return []
+            sims = payload @ (q / q_norm)
+            k = min(top_k, len(ids))
+            order = np.argsort(-sims)[:k]
+            return [(ids[int(i)], float(sims[int(i)])) for i in order]
 
+        q_norm = math.sqrt(sum(x * x for x in query_embedding))
+        if q_norm == 0.0:
+            return []
+        q_unit = [x / q_norm for x in query_embedding]
+        results = [
+            (bid, sum(a * b for a, b in zip(q_unit, vec)))
+            for bid, vec in zip(ids, payload)
+        ]
         results.sort(key=lambda x: x[1], reverse=True)
         return results[:top_k]
 

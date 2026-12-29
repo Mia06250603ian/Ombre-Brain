@@ -112,3 +112,83 @@ async def test_breath_calls_embedding_once_and_fuses_ranking(server_mod, monkeyp
     assert sem_id in out, "高分语义结果(0.85)应融合排进前 5,不应被塞队尾切掉"
     assert feel_id not in out, "feel 桶不应混进普通向量检索"
     assert arch_id not in out, "已归档桶不应混进普通向量检索"
+
+
+@pytest.mark.asyncio
+async def test_marginal_vector_does_not_outrank_exact_keyword_and_old_long_query(server_mod, monkeypatch):
+    """2026-12-29: 刚过 0.70 线的弱语义(0.71)不得压过精准关键词;老记忆正文/中文长句能搜到。"""
+    import frontmatter as fm
+    from datetime import datetime, timedelta
+
+    s = server_mod
+    exact_id = await s.bucket_mgr.create(
+        content="她去眼科医院做了详细检查，医生说眼睛有干眼症需要滴眼药水。",
+        tags=["干眼症", "眼药水"],
+        importance=6,
+        domain=["健康"],
+        valence=0.5,
+        arousal=0.3,
+        name="干眼症复查",
+    )
+    # 回拨为 90 天前的老记忆
+    fpath = s.bucket_mgr._find_bucket_file(exact_id)
+    post = fm.load(fpath)
+    old_ts = (datetime.now() - timedelta(days=90)).isoformat()
+    post["created"] = old_ts
+    post["last_active"] = old_ts
+    with open(fpath, "w", encoding="utf-8") as f:
+        f.write(fm.dumps(post))
+
+    marginal_id = await s.bucket_mgr.create(
+        content="那天聊起买护眼台灯的事情。",
+        tags=["台灯"],
+        importance=6,
+        domain=["生活"],
+        valence=0.5,
+        arousal=0.3,
+        name="护眼台灯",
+    )
+
+    monkeypatch.setattr(s.embedding_engine, "enabled", True)
+    monkeypatch.setattr(s.embedding_engine, "search_similar", AsyncMock(return_value=[(marginal_id, 0.71)]))
+    monkeypatch.setattr(s.dehydrator, "dehydrate", AsyncMock(side_effect=lambda c, m=None: c))
+    monkeypatch.setattr(s.random, "random", lambda: 0.99)
+
+    out = await s._breath_impl(query="干眼症", max_results=2)
+    assert exact_id in out
+    if marginal_id in out:
+        assert out.index(exact_id) < out.index(marginal_id), "精准关键词命中应排在 0.71 弱语义之前"
+
+    # 中文无空格长句也能命中 90 天前的老记忆(无对应标签)
+    monkeypatch.setattr(s.embedding_engine, "search_similar", AsyncMock(return_value=[]))
+    out_long = await s._breath_impl(query="她上次去医院检查眼睛", max_results=5)
+    assert exact_id in out_long, out_long
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_invalidates_on_write_and_delete(tmp_path):
+    """2026-12-29: EmbeddingEngine 内存矩阵缓存在写入/更新/删除后立即失效。"""
+    from embedding_engine import EmbeddingEngine
+
+    ee = EmbeddingEngine({
+        "buckets_dir": str(tmp_path),
+        "embedding": {"enabled": True, "api_key": "test-key", "model": "test-model"},
+    })
+    ee._store_embedding("b1", [1.0, 0.0, 0.0])
+    ee._store_embedding("b2", [0.0, 1.0, 0.0])
+    ee._generate_embedding = AsyncMock(return_value=[1.0, 0.0, 0.0])
+
+    r1 = await ee.search_similar("hello", top_k=2, timeout=0.5)
+    assert r1 and r1[0][0] == "b1"
+    assert ee._vec_cache is not None
+
+    ee._store_embedding("b1", [0.0, 0.0, 1.0])
+    assert ee._vec_cache is None
+    ee._store_embedding("b3", [0.99, 0.1, 0.0])
+    r2 = await ee.search_similar("hello", top_k=2)
+    assert r2 and r2[0][0] == "b3"
+
+    ee.delete_embedding("b3")
+    assert ee._vec_cache is None
+    r3 = await ee.search_similar("hello", top_k=2)
+    assert all(bid != "b3" for bid, _ in r3)
