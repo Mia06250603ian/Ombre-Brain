@@ -7,6 +7,9 @@
 # and provides cosine similarity search.
 # ============================================================
 
+from __future__ import annotations
+
+import asyncio
 import os
 import json
 import math
@@ -67,6 +70,8 @@ class EmbeddingEngine:
         self.last_error = ""
         self.last_error_details = {}
         self._vec_cache = None  # (marker, ids, matrix_or_vecs, is_numpy)
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_loop = None
 
         db_path = os.path.join(config["buckets_dir"], "embeddings.db")
         self.db_path = db_path
@@ -133,6 +138,21 @@ class EmbeddingEngine:
         else:
             return await self._generate_embedding_openai_compat(truncated, timeout=timeout)
 
+    def _get_http_client(self) -> httpx.AsyncClient:
+        """Reuse persistent httpx client on the current event loop to avoid per-call TLS handshakes."""
+        loop = asyncio.get_running_loop()
+        if self._http_client is None or self._http_client.is_closed or self._http_loop is not loop:
+            self._http_client = httpx.AsyncClient(timeout=30.0)
+            self._http_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """Close persistent HTTP client if open."""
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+        self._http_loop = None
+
     async def _generate_embedding_google_native(self, text: str, timeout: float | None = None) -> list[float]:
         """Call Google's native embedding API with key auth."""
         url = f"{self.base_url}/models/{self.model}:embedContent?key={self.api_key}"
@@ -143,20 +163,20 @@ class EmbeddingEngine:
             }
         }
         try:
-            async with httpx.AsyncClient(timeout=timeout or 30.0) as client:
-                response = await client.post(url, json=body)
-                if response.status_code != 200:
-                    self.last_error = f"Google API error: {response.status_code}"
-                    self.last_error_details = {
-                        "request_url": str(url).split("?")[0],
-                        "status_code": response.status_code,
-                        "response_body": response.text[:2000],
-                    }
-                    logger.warning(f"Embedding API call failed: Error code: {response.status_code} - {response.text[:200]}")
-                    return []
-                data = response.json()
-                values = data.get("embedding", {}).get("values", [])
-                return values
+            client = self._get_http_client()
+            response = await client.post(url, json=body, timeout=timeout or 30.0)
+            if response.status_code != 200:
+                self.last_error = f"Google API error: {response.status_code}"
+                self.last_error_details = {
+                    "request_url": str(url).split("?")[0],
+                    "status_code": response.status_code,
+                    "response_body": response.text[:2000],
+                }
+                logger.warning(f"Embedding API call failed: Error code: {response.status_code} - {response.text[:200]}")
+                return []
+            data = response.json()
+            values = data.get("embedding", {}).get("values", [])
+            return values
         except Exception as e:
             self._capture_error(e)
             logger.warning(f"Embedding API call failed: {e}")

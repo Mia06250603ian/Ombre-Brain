@@ -2977,8 +2977,8 @@ async def api_search(request):
 #   OMBRE_RECALL_JUDGE=1|0            开关小模型裁判(默认 1;设 0 立刻回退纯规则)
 #   OMBRE_RECALL_USE_EMBEDDING=1|0    开关向量粗筛通道(默认 1;仅裁判开启时生效)
 #   OMBRE_RECALL_JUDGE_MODEL          裁判专用模型(留空复用 dehydrator.model)
-#   OMBRE_RECALL_JUDGE_TIMEOUT        裁判超时秒数(默认 1.2)
-#   OMBRE_RECALL_EMBED_TIMEOUT        向量超时秒数(默认 0.75)
+#   OMBRE_RECALL_JUDGE_TIMEOUT        裁判超时秒数(默认 0.75;与向量合计 < shim 1.5s 上限)
+#   OMBRE_RECALL_EMBED_TIMEOUT        向量超时秒数(默认 0.45)
 #   OMBRE_RECALL_VECTOR_MIN_SIM       向量进候选池的最低相似度(默认 0.68)
 @mcp.custom_route("/api/recall", methods=["GET"])
 async def api_recall(request):
@@ -3015,8 +3015,8 @@ async def api_recall(request):
     use_judge = _env_flag("OMBRE_RECALL_JUDGE", True)
     use_embed = _env_flag("OMBRE_RECALL_USE_EMBEDDING", True)
     judge_model = os.environ.get("OMBRE_RECALL_JUDGE_MODEL", "").strip() or None
-    judge_timeout = _env_float("OMBRE_RECALL_JUDGE_TIMEOUT", 1.2)
-    embed_timeout = _env_float("OMBRE_RECALL_EMBED_TIMEOUT", 0.75)
+    judge_timeout = _env_float("OMBRE_RECALL_JUDGE_TIMEOUT", 0.75)
+    embed_timeout = _env_float("OMBRE_RECALL_EMBED_TIMEOUT", 0.45)
     vec_min_sim = _env_float("OMBRE_RECALL_VECTOR_MIN_SIM", 0.68)
     try:
         all_buckets = await bucket_mgr.list_all(include_archive=False)

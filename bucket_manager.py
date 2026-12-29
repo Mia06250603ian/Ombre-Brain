@@ -96,7 +96,11 @@ def extract_search_terms(query: str) -> list[str]:
         if _jieba is not None:
             for seg in _jieba.lcut_for_search(run):
                 seg = seg.strip()
-                if len(seg) >= 2 and seg not in _SEARCH_STOP_TERMS:
+                if (
+                    len(seg) >= 2
+                    and seg not in _SEARCH_STOP_TERMS
+                    and not all(c in _SEARCH_STOP_CHARS for c in seg)
+                ):
                     terms.append(seg)
         else:
             # Pure-stdlib fallback: split on function chars, keep 2-3 char chunks or bigrams

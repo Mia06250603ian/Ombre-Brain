@@ -13,8 +13,8 @@
 | `OMBRE_RECALL_JUDGE` | 否 | `1` | 自动浮现是否启用小模型裁判(2026-12-29)。设 `0` 立即退回纯规则 `pick()`,不调 LLM 与向量(**急救开关**) |
 | `OMBRE_RECALL_USE_EMBEDDING` | 否 | `1` | 自动浮现粗筛是否启用语义向量通道(仅裁判开启且 embedding 可用时生效) |
 | `OMBRE_RECALL_JUDGE_MODEL` | 否 | `""` | 自动浮现裁判专用模型名(留空则复用 `dehydration.model`) |
-| `OMBRE_RECALL_JUDGE_TIMEOUT` | 否 | `1.2` | 自动浮现小模型裁判超时秒数(超时自动安全回退严格规则) |
-| `OMBRE_RECALL_EMBED_TIMEOUT` | 否 | `0.75` | 自动浮现向量粗筛超时秒数 |
+| `OMBRE_RECALL_JUDGE_TIMEOUT` | 否 | `0.75` | 自动浮现小模型裁判超时秒数(超时自动安全回退严格规则;与向量粗筛合计控制在 shim `1.5s` 上限内) |
+| `OMBRE_RECALL_EMBED_TIMEOUT` | 否 | `0.45` | 自动浮现向量粗筛超时秒数 |
 | `OMBRE_RECALL_VECTOR_MIN_SIM` | 否 | `0.68` | 自动浮现向量候选入池最低余弦相似度(仅进候选池交裁判终审,不会未经裁判直接放行) |
 | `OMBRE_APP_TOKEN` | 否 | — | **App 的小钥匙**(2026-11-01):原生 App「Intertidal」的 Journal 页经 dwell-bridge 读 / 改 / 删记忆、信箱、便利贴,dwell 带 `Authorization: Bearer <它>`。**只开白名单**(`server.py` 的 `_APP_TOKEN_ROUTES`:桶列表 / 桶详情 / 改桶 / 删桶 / 信箱读改删 / 便利贴读勾改删),设置、导入、改密码、回收站一律不开。**不设 = 关着,与改动前完全相同**。值与 dwell-bridge 的 `OMBRE_APP_TOKEN` 相同,不入库 |
 | `OMBRE_MCP_TOKEN` | 否 | — | **机器走的门的钥匙**(2026-10-03,`mcp_guard.py`)。设了之后 `/mcp`、`/breath-hook`、`/dream-hook` 要求 `Authorization: Bearer <它>`(或 `X-Ombre-Token`),否则 401。**不设 = 不上锁,与改动前完全相同**。晏(shim 的 `mcp-servers.json`)、Claude Code 会话、开场钩子、GitHub 体检(secret 同名,可选)用同一把。不入库 |
